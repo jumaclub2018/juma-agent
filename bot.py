@@ -73,9 +73,10 @@ def clean_text(value, limit=3500):
 
 
 class Bot:
-    def __init__(self, client, store, owner, token, engine, voice, calendar):
+    def __init__(self, client, store, owner, token, engine, voice, calendar, speech=None):
         self.client, self.store, self.owner, self.token = client, store, owner, token
         self.engine, self.voice, self.calendar = engine, voice, calendar
+        self.speech = speech
         self.stopping = asyncio.Event()
         self.wakeup = asyncio.Event()
         self.integration = {}
@@ -100,6 +101,52 @@ class Bot:
         return await self.api("sendMessage", {"chat_id": chat_id or self.owner, "text": clean_text(text),
                               "reply_markup": markup or KEYBOARD, "disable_web_page_preview": True})
 
+    def voice_replies_enabled(self):
+        status = self.integration.get("speech", {}).get("status", "ready")
+        return bool(self.speech and self.store.get_state("voice_replies", True) and status == "ready")
+
+    async def send_voice_reply(self, text):
+        """Send one synthesized reply only to the owner; never retry audio sends.
+
+        Delivery failures are handled by present(), independently of the already
+        recorded result of the user's action.
+        """
+        audio = await self.speech.synthesize(text)
+        if not isinstance(audio, bytes) or not audio or len(audio) > 20 * 1024 * 1024:
+            raise ConnectorError("Не удалось подготовить голосовой ответ.")
+        try:
+            response = await self.client.post(
+                f"https://api.telegram.org/bot{self.token}/sendVoice",
+                data={"chat_id": str(self.owner), "reply_markup": json.dumps(KEYBOARD, ensure_ascii=False)},
+                files={"voice": ("reply.ogg", audio, "audio/ogg")},
+                timeout=httpx.Timeout(45, connect=10),
+                follow_redirects=False,
+            )
+            body = response.json()
+            if not response.is_success or not isinstance(body, dict) or not body.get("ok"):
+                raise ConnectorError("Не удалось доставить голосовой ответ.")
+            return body.get("result")
+        except (httpx.HTTPError, ValueError):
+            raise ConnectorError("Не удалось доставить голосовой ответ.") from None
+
+    async def try_voice_reply(self, text):
+        try:
+            await self.send_voice_reply(text)
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # No exception body: HTTP exceptions may include the bot token.
+            LOG.warning("voice_reply_unavailable type=%s", type(exc).__name__)
+            return False
+
+    async def reply_text_fallback(self, text, markup=None):
+        try:
+            await self.say(text, markup)
+        except ConnectorError:
+            # A failed receipt is not a failed calendar/task/message action.
+            LOG.warning("reply_notice_not_delivered")
+
     async def initialize(self):
         me = await self.api("getMe")
         self.username = me.get("username", "")
@@ -107,12 +154,17 @@ class Bot:
         if webhook.get("url"):
             raise RuntimeError("Existing webhook is configured; polling startup refused")
         # Probe integrations without reading calendar event contents or sending messages.
-        voice_result, calendar_result, ai_result = await asyncio.gather(
-            self.voice.warmup(), self.calendar.probe(), self.engine.probe(), return_exceptions=True)
+        checks = [self.voice.warmup(), self.calendar.probe(), self.engine.probe()]
+        if self.speech is not None:
+            checks.append(self.speech.warmup())
+        results = await asyncio.gather(*checks, return_exceptions=True)
+        voice_result, calendar_result, ai_result = results[:3]
+        speech_result = results[3] if len(results) > 3 else {"status": "not_configured"}
         self.integration = {
             "voice": voice_result if isinstance(voice_result, dict) else {"status": "unavailable"},
             "calendar": calendar_result if isinstance(calendar_result, dict) else {"status": "unavailable"},
             "ai": ai_result if isinstance(ai_result, dict) else {"status": "unavailable"},
+            "speech": speech_result if isinstance(speech_result, dict) else {"status": "unavailable"},
             "max": {"status": "configured" if os.getenv("MAX_BOT_TOKEN") else "not_configured"},
         }
         # Log availability only; connector dictionaries may contain account IDs.
@@ -177,13 +229,17 @@ class Bot:
                     self.store.set_command_status(uid, "succeeded", clean_text(detail or "Обработано", 1000))
             except (ConnectorError, VoiceError) as e:
                 self.store.set_command_status(uid, "unknown" if getattr(e, "uncertain", False) else "failed", clean_text(e, 500))
-                try: await self.say(str(e))
+                original_message = command["update"].get("message", {})
+                is_voice = bool(original_message.get("voice") or original_message.get("audio"))
+                try: await self.present(Outcome("error", str(e)), as_voice=is_voice)
                 except ConnectorError: LOG.warning("error_notice_not_delivered")
             except Exception:
                 # No exception bodies: HTTP/client exceptions can include credentials.
                 self.store.set_command_status(uid, "unknown", "Не удалось подтвердить результат")
                 LOG.error("command_interrupted update_id=%s", uid)
-                try: await self.say("Не удалось подтвердить результат. Проверь «Историю»; автоматически повторять действие не буду.")
+                original_message = command["update"].get("message", {})
+                is_voice = bool(original_message.get("voice") or original_message.get("audio"))
+                try: await self.present(Outcome("error", "Не удалось подтвердить результат. Проверь «Историю»; автоматически повторять действие не буду."), as_voice=is_voice)
                 except ConnectorError: pass
 
     async def handle(self, update):
@@ -214,7 +270,8 @@ class Bot:
         text = menu.get(text, text)
         command = text.split(" ", 1)[0].split("@")[0]
         if command in ("/start", "/help"):
-            await self.say("Твой личный помощник\n\nЗапиши голосовое или напиши, что сделать.\n\n«Запиши завтра в 12 встречу с арендодателем»\n«Перенеси её на 15 часов»\n«Добавь задачу заказать форму»\n«Запомни идею для школы…»\n\nВыполненное отмечаю 👍. Если чего-то не хватает — уточню. Время — московское.")
+            voice_hint = "На голосовые отвечаю голосом." if self.voice_replies_enabled() else "На голосовые отвечаю текстом."
+            await self.say("Твой личный помощник\n\nЗапиши голосовое или напиши, что сделать.\n\n«Запиши завтра в 12 встречу с арендодателем»\n«Перенеси её на 15 часов»\n«Добавь задачу заказать форму»\n«Запомни идею для школы…»\n\n" + voice_hint + " Текстовые поручения отмечаю 👍 в тихом режиме. Если чего-то не хватает — уточню. Время — московское.")
             return "Открыто главное меню"
         if command == "/calendar": return await self.calendar_menu()
         if command == "/tasks": return await self.tasks_menu()
@@ -252,14 +309,37 @@ class Bot:
             await self.say("Пока принимаю голосовые и текст. Напиши, что нужно сделать с этим файлом.")
             return "Нужно текстовое поручение"
         outcome = await self.engine.run(update["update_id"], text)
-        await self.present(outcome, m.get("message_id"))
+        await self.present(outcome, m.get("message_id"), as_voice=bool(m.get("voice") or m.get("audio")))
         if outcome.kind == "error":
             # Keep failures as failures in the user-visible command journal.
             self.store.set_command_status(update["update_id"], "failed", outcome.text[:1000])
             return {"status": "failed", "detail": outcome.text}
         return outcome.text
 
-    async def present(self, outcome, message_id=None):
+    async def present(self, outcome, message_id=None, as_voice=False):
+        wants_voice = bool(as_voice and self.store.get_state("voice_replies", True))
+        if wants_voice:
+            text = outcome.text or "Готово."
+            if outcome.confirmation:
+                markup = {"inline_keyboard": [[{"text": "Удалить событие", "callback_data": "delete:" + outcome.confirmation}, {"text": "Оставить", "callback_data": "cancel"}]]}
+                await self.reply_text_fallback(text, markup)
+                if self.voice_replies_enabled():
+                    await self.try_voice_reply("Для удаления события нужно твоё подтверждение. Нажми нужную кнопку под сообщением.")
+                return
+            if len(text) > 600 or "https://" in text or "http://" in text:
+                await self.reply_text_fallback(text)
+                if self.voice_replies_enabled():
+                    brief = {
+                        "error": "Не удалось завершить поручение. Подробности написал в сообщении.",
+                        "question": "Нужно уточнение. Вопрос написал в сообщении.",
+                        "done": "Готово. Подробности написал в сообщении.",
+                    }.get(outcome.kind, "Подготовил ответ. Подробности написал в сообщении, чтобы тебе было удобно их посмотреть.")
+                    await self.try_voice_reply(brief)
+                return
+            if self.voice_replies_enabled() and await self.try_voice_reply(text):
+                return
+            await self.reply_text_fallback(text)
+            return
         if outcome.confirmation:
             await self.say(outcome.text, {"inline_keyboard": [[{"text": "Удалить событие", "callback_data": "delete:" + outcome.confirmation}, {"text": "Оставить", "callback_data": "cancel"}]]})
         elif outcome.kind == "done" and self.store.get_state("quiet", True) and message_id:
@@ -307,8 +387,10 @@ class Bot:
 
     async def settings_menu(self):
         quiet = self.store.get_state("quiet", True)
-        await self.say("⚙️ Настройки\n\nОтветы: " + ("тихий режим — отметка 👍" if quiet else "короткое подтверждение") + "\nВремя: Москва\nАвтоматические сводки: выключены\n\nЗадачи и заметки сохраняются в помощнике.",
+        voice_replies = self.store.get_state("voice_replies", True)
+        await self.say("⚙️ Настройки\n\nТекстовые ответы: " + ("тихий режим — отметка 👍" if quiet else "короткое подтверждение") + "\nГолосовые ответы: " + ("включены" if voice_replies else "выключены") + "\nВремя: Москва\nАвтоматические сводки: выключены\n\nЗадачи и заметки сохраняются в помощнике.",
           {"inline_keyboard": [[{"text": "Включить короткие ответы" if quiet else "Включить тихий режим", "callback_data": "quiet"}],
+          [{"text": "Голосовые ответы: включены 🎙" if voice_replies else "Голосовые ответы: выключены", "callback_data": "voice_replies"}],
           [{"text": "Подключения", "callback_data": "connections"}, {"text": "Чаты", "callback_data": "chats"}],
           [{"text": "История поручений", "callback_data": "history"}]]})
         return "Просмотр настроек"
@@ -324,15 +406,20 @@ class Bot:
         if data == "quiet":
             self.store.set_state("quiet", not self.store.get_state("quiet", True))
             return await self.settings_menu()
+        if data == "voice_replies":
+            self.store.set_state("voice_replies", not self.store.get_state("voice_replies", True))
+            return await self.settings_menu()
         if data == "chats": await self.chats_menu(); return "Просмотр чатов"
         if data == "connections":
             cal = await self.calendar.probe()
             self.integration["calendar"] = cal
             voice = self.integration.get("voice", {}).get("status", "unavailable")
             ai = self.integration.get("ai", {}).get("status", "unavailable")
+            speech = self.integration.get("speech", {}).get("status", "unavailable")
             await self.say("Подключения\n\nTelegram: подключён\nГолос: " + ("на сервере" if voice in ("ready", "available", "connected") else "требует проверки") +
                 "\nGoogle Calendar: " + ("подключён" if cal.get("status") in ("connected", "ready") else "нужно обновить доступ Google") +
                 "\nИИ: " + ("подключён" if ai == "ready" else "требует проверки") +
+                "\nГолосовые ответы: " + ("готовы" if speech == "ready" else "требуют проверки") +
                 "\nMAX: " + ("токен настроен" if os.getenv("MAX_BOT_TOKEN") else "ещё не подключён"))
             return "Проверка подключений"
         if data in ("taskadd", "noteadd"):
@@ -355,6 +442,8 @@ class Bot:
 
 
 async def main():
+    from personal.speech import SpeechSynthesizer
+
     token = os.environ.get("AGENT_BOT_TOKEN", "")
     owner = int(os.environ.get("ADMIN_ID", "0"))
     if not token or owner <= 0:
@@ -369,8 +458,9 @@ async def main():
         calendar = GoogleCalendar(client, os.getenv("GOOGLE_TOKEN_JSON", ""), os.getenv("GOOGLE_CALENDAR_ID", "primary"))
         messenger = Messenger(client, token, os.getenv("MAX_BOT_TOKEN", ""))
         voice = VoiceTranscriber(client, os.getenv("STT_MODEL_PATH", "/opt/voice-model"), os.getenv("OPENAI_API_KEY", ""))
+        speech = SpeechSynthesizer(model_path=os.getenv("TTS_MODEL_PATH", "/opt/tts/ru_RU-dmitri-medium.onnx"))
         engine = Engine(client, store, calendar, messenger, os.getenv("ANTHROPIC_KEY", ""), os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5"))
-        bot = Bot(client, store, owner, token, engine, voice, calendar)
+        bot = Bot(client, store, owner, token, engine, voice, calendar, speech=speech)
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT): loop.add_signal_handler(sig, bot.stopping.set)
         await bot.initialize()
