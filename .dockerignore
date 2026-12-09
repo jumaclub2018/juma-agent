@@ -1,5 +1,6 @@
 .git
-tests
+tests/*
+!tests/test_live_voice.py
 __pycache__
 *.pyc
 *.sqlite*
