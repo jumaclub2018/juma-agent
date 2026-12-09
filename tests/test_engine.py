@@ -9,6 +9,7 @@ import httpx
 
 from personal.connectors import ConnectorError
 from personal.engine import Engine
+from personal.recipients import alias_candidates, mentioned_recipients
 from personal.store import Store
 
 
@@ -211,6 +212,15 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.mutations, 0)
         self.assertEqual(self.calendar.created, [])
 
+    async def test_feminine_success_claim_without_effect_is_rejected(self):
+        for uid, text in enumerate(("Отправила сообщение.", "Сохранила заметку.", "Перенесла встречу.", "Выполнила поручение."), start=701):
+            self.responses = [[tool("finish", {"kind": "answer", "text": text})]]
+            result = await self.engine.run(uid, "Что с поручением?")
+            self.assertEqual(result.kind, "error", text)
+            self.assertEqual(result.mutations, 0)
+        self.assertFalse(self.messenger.calls)
+        self.assertFalse(self.calendar.created)
+
     async def test_model_loop_is_bounded(self):
         self.responses = [[tool("find_notes", {})] for _ in range(7)]
         result = await self.engine.run(16, "Найди заметки")
@@ -308,7 +318,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.engine.set_capabilities({"calendar": {"status": "unavailable", "refresh_token": "secret-must-not-leak"}})
         self.responses = [[tool("finish", {"kind": "answer", "text": "Календарь требует переподключения."})]]
         await self.engine.run(506, "Работает ли календарь?")
-        system = self.requests[0]["system"]
+        system = "\n".join(block["text"] for block in self.requests[0]["system"])
         self.assertIn('"calendar": {"status": "unavailable"}', system)
         self.assertIn('"telegram_chats": 0', system)
         self.assertNotIn("secret-must-not-leak", system)
@@ -333,6 +343,194 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.kind, "answer")
         self.assertEqual(result.text, "Результаты не найдены.")
         self.assertEqual(len(self.requests), 1)
+
+    async def test_declined_and_reordered_full_name_sends_once_without_finish_roundtrip(self):
+        self.store.bind_target("Илья Рощин", "telegram", "business:test:200")
+        self.responses = [[tool("send_message", {"alias": "Рощину Илье", "platform": "telegram", "text": "Буду в семь"})]]
+        result = await self.engine.run(601, "Отправь сообщение Рощину Илье: «Буду в семь»")
+        self.assertEqual(result.kind, "done")
+        self.assertIn("Илья Рощин", result.text)
+        self.assertEqual(self.messenger.calls, [("telegram", "business:test:200", "Буду в семь")])
+        self.assertEqual(len(self.requests), 1)
+        context = self.requests[0]["system"][-1]["text"]
+        self.assertIn('"matched_recipients": [{"alias": "Илья Рощин"', context)
+        self.assertEqual((await self.engine.run(601, "Отправь сообщение Рощину Илье: «Буду в семь»")).kind, "done")
+        self.assertEqual(len(self.messenger.calls), 1)
+
+    async def test_name_inflections_do_not_merge_different_people(self):
+        self.store.bind_target("Илья Рощин", "telegram", "business:test:200")
+        self.store.bind_target("Иван Рощин", "telegram", "business:test:201")
+        self.store.bind_target("Илья Петров", "telegram", "business:test:202")
+        self.responses = [[tool("send_message", {"alias": "Илья Петров", "platform": "telegram", "text": "Привет"})]]
+        result = await self.engine.run(602, "Напиши Илье Рощину: «Привет»")
+        self.assertEqual(result.kind, "question")
+        self.assertFalse(self.messenger.calls)
+        for uid, reference in [(603, "Рощину"), (604, "Илье"), (605, "Рощину Иване"), (606, "Илье Рошину")]:
+            self.responses = [[tool("send_message", {"alias": "Илья Рощин", "platform": "telegram", "text": "Привет"})]]
+            self.assertEqual((await self.engine.run(uid, f"Напиши {reference}: «Привет»")).kind, "question")
+        self.assertFalse(self.messenger.calls)
+
+    async def test_equivalent_registered_full_names_remain_ambiguous(self):
+        self.store.bind_target("Илья Рощин", "telegram", "business:test:200")
+        self.store.bind_target("Рощин Илья", "telegram", "business:test:201")
+        self.responses = [[tool("send_message", {"alias": "Илья Рощин", "platform": "telegram", "text": "Привет"})]]
+        result = await self.engine.run(607, "Напиши Рощину Илье: «Привет»")
+        self.assertEqual(result.kind, "question")
+        self.assertIn("несколько", result.text)
+        self.assertEqual(self.messenger.calls, [])
+
+    async def test_full_name_in_two_platforms_requires_platform_and_never_switches(self):
+        self.store.bind_target("Илья Рощин", "telegram", "business:test:200")
+        self.store.bind_target("Илья Рощин", "max", "201")
+        args = {"alias": "Илья Рощин", "platform": "telegram", "text": "Привет"}
+        self.responses = [[tool("send_message", args)]]
+        self.assertEqual((await self.engine.run(608, "Отправь Рощину Илье: «Привет»")).kind, "question")
+        self.responses = [[tool("send_message", {**args, "platform": "max"})]]
+        self.assertEqual((await self.engine.run(609, "Отправь в Telegram Рощину Илье: «Привет»")).kind, "error")
+        self.assertEqual(self.messenger.calls, [])
+        self.responses = [[tool("send_message", args)]]
+        self.assertEqual((await self.engine.run(610, "Отправь в Telegram Рощину Илье: «Привет»")).kind, "done")
+        self.assertEqual(self.messenger.calls[0][:2], ("telegram", "business:test:200"))
+
+    async def test_recipient_name_only_in_body_or_topic_cannot_authorize_sending(self):
+        self.store.bind_target("Илья Рощин", "telegram", "business:test:200")
+        self.store.bind_target("Селятино", "telegram", "-1")
+        for uid, text in [(611, "Отправь сообщение: Илья Рощин привет"),
+                          (612, "Отправь сообщение про Илью Рощина: «Привет»"),
+                          (613, "Отправь в Селятино: «Илья Рощин передаёт привет»")]:
+            self.responses = [[tool("send_message", {"alias": "Илья Рощин", "platform": "telegram", "text": "Привет"})]]
+            self.assertEqual((await self.engine.run(uid, text)).kind, "question")
+        self.assertFalse(self.messenger.calls)
+
+    async def test_recipient_without_message_asks_for_content(self):
+        self.store.bind_target("Илья Рощин", "telegram", "business:test:200")
+        self.responses = [[tool("send_message", {"alias": "Илья Рощин", "platform": "telegram", "text": "Придуманный привет"})]]
+        result = await self.engine.run(614, "Отправь сообщение Рощину Илье")
+        self.assertEqual(result.kind, "question")
+        self.assertIn("Что передать", result.text)
+        self.assertFalse(self.messenger.calls)
+
+    async def test_unknown_chat_reports_discovery_not_missing_account_access(self):
+        self.engine.business = Mock()
+        self.engine.business.status.return_value = {"status": "connected", "reason": "chat_not_discovered", "can_reply": True,
+                                                   "discovery": "no_chats_observed", "chat_count": 0, "client_secret": "never-include"}
+        self.engine.business.diagnose.return_value = {"reason": "chat_not_discovered",
+            "text": "Подключение аккаунта есть, но Telegram ещё не передал нужный диалог; выбери личный контакт."}
+        self.responses = [[tool("send_message", {"alias": "Илья Рощин", "platform": "telegram", "text": "Привет"})]]
+        result = await self.engine.run(615, "Напиши Рощину Илье: «Привет»")
+        self.assertEqual(result.kind, "error")
+        self.assertIn("Подключение аккаунта есть", result.text)
+        self.assertNotIn("нет доступа", result.text.lower())
+        snapshot = self.engine.capability_snapshot()["telegram_personal"]
+        self.assertEqual((snapshot["status"], snapshot["can_reply"], snapshot["chat_count"]), ("connected", True, 0))
+        self.assertNotIn("never-include", json.dumps(self.requests))
+        self.assertFalse(self.messenger.calls)
+
+    async def test_alias_variants_have_one_action_receipt_for_same_destination(self):
+        self.store.bind_target("Илья Рощин", "telegram", "business:test:200")
+        self.responses = [[tool("send_message", {"alias": "Илья Рощин", "platform": "telegram", "text": "Привет"}),
+                           tool("send_message", {"alias": "Рощину Илье", "platform": "telegram", "text": "Привет"}, "call-2"),
+                           tool("finish", {"kind": "done", "text": "Отправила."}, "call-3")]]
+        self.assertEqual((await self.engine.run(616, "Напиши Рощину Илье: «Привет»")).kind, "done")
+        self.assertEqual(len(self.messenger.calls), 1)
+
+    async def test_send_shortcut_does_not_drop_later_requested_action(self):
+        self.store.bind_target("Илья Рощин", "telegram", "business:test:200")
+        self.responses = [[tool("send_message", {"alias": "Илья Рощин", "platform": "telegram", "text": "Привет"})],
+                          [tool("add_task", {"title": "Позвонить"}), tool("finish", {"kind": "done", "text": "Отправила и добавила задачу."}, "call-2")]]
+        result = await self.engine.run(617, "Напиши Илье Рощину «Привет» и добавь задачу Позвонить")
+        self.assertEqual((result.kind, result.mutations), ("done", 2))
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(len(self.store.list_tasks()), 1)
+
+    async def test_only_stable_prompt_prefix_is_cached(self):
+        self.responses = [[tool("finish", {"kind": "answer", "text": "Можно вести задачи и заметки."})]]
+        await self.engine.run(618, "Что ты умеешь?")
+        system = self.requests[0]["system"]
+        self.assertEqual(system[0]["cache_control"], {"type": "ephemeral"})
+        self.assertNotIn("cache_control", system[1])
+        self.assertNotIn("now_moscow", system[0]["text"])
+        self.assertIn("now_moscow", system[1]["text"])
+        self.assertIn("женском роде", system[0]["text"])
+        self.assertEqual(self.requests[0]["max_tokens"], 1200)
+
+    async def test_decorated_duplicate_contact_does_not_hide_ambiguity(self):
+        self.store.bind_target("Илья Рощин", "telegram", "business:test:200")
+        self.store.bind_target("Илья Рощин @ilya_second", "telegram", "business:test:201")
+        self.store.bind_target("Илья Рощин 202", "telegram", "business:test:202")
+        self.responses = [[tool("send_message", {"alias": "Илья Рощин", "platform": "telegram", "text": "Привет"})]]
+        result = await self.engine.run(621, "Напиши Илью Рощину: «Привет»")
+        self.assertEqual(result.kind, "question")
+        self.assertFalse(self.messenger.calls)
+        self.responses = [[tool("send_message", {"alias": "Илья Рощин", "platform": "telegram", "text": "Привет"})], done()]
+        result = await self.engine.run(622, "Илья Рощин @ilya_second")
+        self.assertEqual(result.kind, "done")
+        self.assertEqual(self.messenger.calls, [("telegram", "business:test:201", "Привет")])
+
+    async def test_existing_startup_probe_validates_cached_system_shape_without_an_extra_call(self):
+        calls = []
+        def transport(request):
+            calls.append(request)
+            return httpx.Response(200, json={"data": []} if request.method == "GET" else {"content": [{"type": "text", "text": "OK"}]})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            engine = Engine(client, self.store, self.calendar, self.messenger, "test-key")
+            self.assertEqual((await engine.probe())["status"], "ready")
+        self.assertEqual(len(calls), 2)
+        payload = json.loads(calls[-1].content)
+        self.assertEqual(payload["system"][0]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(payload["messages"], [{"role": "user", "content": "Reply with the single word OK."}])
+        self.assertNotIn("tools", payload)
+
+    async def test_phone_lookup_asks_city_then_returns_sourced_button_without_reformulation(self):
+        contact = {"name": "Парк Солнечный", "address": "Москва", "phone": "+74951234567",
+                   "source_url": "https://example.com/contacts", "source_title": "Контакты парка"}
+        source = {"url": contact["source_url"], "title": contact["source_title"]}
+        self.engine.web.find_business_phone = AsyncMock(side_effect=[
+            {"status": "needs_location", "text": "В каком городе искать парк?", "sources": [], "call_contacts": [], "read_only": True},
+            {"status": "ok", "text": "Нашла телефон парка. Нажми «Позвонить».", "sources": [source], "call_contacts": [contact], "read_only": True},
+        ])
+        self.responses = [[tool("find_business_phone", {"query": "Парк Солнечный", "location": ""})]]
+        first = await self.engine.run(619, "Найди номер парка Солнечный и покажи кнопку Позвонить")
+        self.assertEqual(first.kind, "question")
+        self.assertEqual(first.call_contacts, [])
+        self.assertEqual(len(self.requests), 1)
+        self.responses = [[tool("find_business_phone", {"query": "Парк Солнечный", "location": "Москва"})]]
+        result = await self.engine.run(620, "Москва")
+        self.assertEqual(result.kind, "answer")
+        self.assertEqual(result.call_contacts, [contact])
+        self.assertEqual(result.sources, [source])
+        self.assertIn(source["url"], result.text)
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(result.mutations, 0)
+        self.assertFalse(self.messenger.calls)
+
+
+class RecipientMatchingTests(unittest.TestCase):
+    def test_explicit_forms_and_word_orders_only(self):
+        target = {"alias": "Илья Рощин", "platform": "telegram", "chat_id": "200"}
+        for name in ("Рощину Илье", "Илье Рощину", "РОЩИН ИЛЬЯ", "Илью Рощина", "Ильёй Рощиным", "Илью Рощину"):
+            self.assertEqual(alias_candidates(name, [target]), [target], name)
+        for name in ("Рощин", "Илья", "Рошчин Илья", "Илья Рощинин", "Иван Рощин", "Ilya Roshchin"):
+            self.assertEqual(alias_candidates(name, [target]), [], name)
+
+    def test_other_russian_names_and_yo_are_supported_without_stemming(self):
+        for alias, form in [("Пётр Фёдоров", "Федорову Петру"), ("Сергей Иванов", "Иванову Сергею"),
+                            ("Анна Петрова", "Петровой Анне"), ("Дмитрий Зеленский", "Зеленскому Дмитрию")]:
+            target = {"alias": alias, "platform": "telegram", "chat_id": "200"}
+            self.assertEqual(alias_candidates(form, [target]), [target])
+        targets = [{"alias": "Илья Рощин", "platform": "telegram", "chat_id": "200"},
+                   {"alias": "Илья", "platform": "telegram", "chat_id": "201"}]
+        self.assertEqual(mentioned_recipients("Напиши Илья Рощин", targets), targets[:1])
+
+    def test_explicit_decorated_name_selects_only_that_contact(self):
+        targets = [{"alias": "Илья Рощин", "platform": "telegram", "chat_id": "200"},
+                   {"alias": "Илья Рощин @second", "platform": "telegram", "chat_id": "201"},
+                   {"alias": "Илья Рощин 202 (1)", "platform": "telegram", "chat_id": "202"}]
+        self.assertEqual(alias_candidates("Рощину Илье", targets), targets)
+        self.assertEqual(mentioned_recipients("Напиши Рощину Илье", targets), targets)
+        self.assertEqual(alias_candidates("Рощину Илье @second", targets), targets[1:2])
+        self.assertEqual(mentioned_recipients("Напиши Рощину Илье @second", targets), targets[1:2])
+        self.assertEqual(mentioned_recipients("Напиши Рощину Илье 202 (1)", targets), targets[2:])
 
 
 if __name__ == "__main__":

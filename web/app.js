@@ -186,6 +186,7 @@
       starting: ["ЕЩЁ МГНОВЕНИЕ", "Подключаю микрофон", "Разреши доступ к микрофону на телефоне."],
       listening: ["Я РЯДОМ", "Слушаю тебя", "Говори спокойно. Я отвечу после небольшой паузы."],
       processing: ["ПОРУЧЕНИЕ ПРИНЯТО", "Занимаюсь твоим вопросом", "Результат появится здесь, как только будет готов."],
+      synthesizing: ["ОТВЕТ ГОТОВ", "Готовлю голосовой ответ", "Текст уже появился ниже. Озвучку можно остановить."],
       speaking: ["ОТВЕТ ДЛЯ ТЕБЯ", "Вот что получилось", "Чтобы сказать что-то ещё, нажми «Перебить»."],
     }[mode] || ["", "", ""];
     $("voice-card").dataset.mode = mode;
@@ -195,7 +196,7 @@
     const capabilities = state.status && state.status.capabilities;
     $("start-button").disabled = !state.authenticated || Boolean(capabilities && capabilities.voice_input === false);
     $("end-button").hidden = !state.active && mode !== "starting";
-    $("interrupt-button").hidden = !state.active || mode !== "speaking";
+    $("interrupt-button").hidden = !state.active || !["speaking", "synthesizing"].includes(mode);
     $("voice-hint").textContent = state.active ?
       "Пока готовлю и озвучиваю ответ, микрофон на паузе." :
       capabilities && capabilities.voice_input === false ? "Голос пока недоступен. Можно написать поручение ниже." :
@@ -392,7 +393,7 @@
     const root = element("article", `message message-${role}`);
     root.append(element("span", "message-label", role === "user" ? "Ты" : "JUMA"));
     const body = element("div", "message-body"); root.append(body);
-    const node = { root, body, actions: null, sources: null, text: "" };
+    const node = { root, body, actions: null, sources: null, calls: null, text: "" };
     entry[role] = node;
     $("conversation-empty").hidden = true; $("conversation").append(root);
     $("conversation-label").textContent = "Твои поручения и ответы";
@@ -427,6 +428,21 @@
         else confirm.disabled = false;
       }, "primary-button");
       actions.append(confirm); reply.root.append(actions); reply.actions = actions;
+    }
+    if (!pending && Array.isArray(outcome.call_contacts) && !reply.calls) {
+      const calls = element("div", "call-contacts");
+      for (const contact of outcome.call_contacts.slice(0, 3)) {
+        if (!contact || !/^\+[1-9][0-9]{7,14}$/.test(contact.phone || "")) continue;
+        const card = element("div", "call-contact");
+        card.append(element("strong", "", String(contact.name || "Организация").slice(0, 160)));
+        if (contact.address) card.append(element("span", "call-address", String(contact.address).slice(0, 240)));
+        const link = element("a", "primary-button call-button", "Позвонить · " + contact.phone);
+        link.href = "tel:" + contact.phone;
+        link.addEventListener("click", () => stopSession({ quiet: true }));
+        card.append(link); calls.append(card);
+      }
+      if (calls.childElementCount) reply.root.append(calls);
+      reply.calls = calls;
     }
     if (!pending && Array.isArray(outcome.sources) && !reply.sources) {
       const sources = element("div", "source-links");
@@ -508,7 +524,8 @@
         if (result.status !== "running" && result.outcome) {
           renderJob(result); setActiveJob(null);
           const replyText = result.outcome.text || "Готово.";
-          if (state.active) await speakReply(replyText);
+          if (state.active) await speakReply(Array.isArray(result.outcome.call_contacts) && result.outcome.call_contacts.length ?
+            "Нашла телефон. Название, адрес и кнопка «Позвонить» на экране." : replyText);
           else setMode("idle");
           if (!controller.signal.aborted) await refreshStatus();
           return;
@@ -535,7 +552,7 @@
         if (performance.now() - started > 240000) {
           showNotice("Поручение занимает больше времени. Можно проверить результат чуть позже."); break;
         }
-        await wait(failures ? 2500 : 1100, controller.signal);
+        await wait(failures ? 2500 : performance.now() - started < 15000 ? 350 : 800, controller.signal);
       }
     } finally {
       if (state.pollController === controller) state.pollController = null;
@@ -559,7 +576,7 @@
     const generation = state.speechGeneration;
     const controller = new AbortController(); state.speechController = controller;
     const context = state.audio;
-    setMode("processing");
+    setMode("synthesizing");
     try {
       const bytes = await api("/api/speech", { method: "POST", body: { text: shortSpeech(text) }, binary: true, signal: controller.signal, timeout: 75000 });
       if (!state.active || generation !== state.speechGeneration || context !== state.audio) return;
@@ -622,12 +639,23 @@
       if (key === "calendar") renderGoogleSetup(card, data, connected);
       if (key === "telegram") {
         const actions = element("div", "message-actions");
+        const contact = element("a", "secondary-button", "Выбрать человека");
+        contact.href = "https://t.me/jumaagent_bot?start=contact"; contact.target = "_blank"; contact.rel = "noopener noreferrer";
+        contact.addEventListener("click", (event) => {
+          if (isTelegram && typeof tg.openTelegramLink === "function") { event.preventDefault(); tg.openTelegramLink(contact.href); }
+        });
+        actions.append(contact);
         const link = element("a", "secondary-button", "Подключить группу");
         link.href = "https://t.me/jumaagent_bot?start=group"; link.target = "_blank"; link.rel = "noopener noreferrer";
         link.addEventListener("click", (event) => {
           if (isTelegram && typeof tg.openTelegramLink === "function") { event.preventDefault(); tg.openTelegramLink(link.href); }
         });
         actions.append(link); card.append(actions);
+        if (connection.status === "connected") {
+          card.append(element("p", "setup-hint", `Адресатов в каталоге: ${Number(connection.personal_chats) || 0}. ` +
+            (connection.can_reply ? "Разрешение на ответы включено. Доступность конкретного диалога проверяет Telegram." : "Разрешение на ответы выключено. Включи его в настройках подключения бота.")));
+        }
+        card.append(element("p", "setup-hint", "Если разрешения уже выданы, но помощник не находит человека, выбери его кнопкой выше. Прежняя переписка при этом не загружается."));
         const details = element("details", "setup-details"); details.append(element("summary", "", "Подключить личные диалоги"));
         if (connection.secretary_mode === "requires_botfather") {
           details.append(element("p", "", "Сначала включи у @BotFather для @jumaagent_bot режим Secretary Mode — подключение бота к аккаунтам."));

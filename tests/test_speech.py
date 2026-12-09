@@ -27,7 +27,7 @@ OGG_BYTES = b"OggS" + b"\x00" * 24 + b"OpusHead" + b"\x00" * 50
 class SpeechTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.path = Path(self.tmp.name) / "ru_RU-dmitri-medium.onnx"
+        self.path = Path(self.tmp.name) / "ru_RU-irina-medium.onnx"
         self.path.write_bytes(b"mock-model")
         Path(str(self.path) + ".json").write_text(
             '{"phoneme_type":"espeak","espeak":{"voice":"ru"},"audio":{"sample_rate":22050}}',
@@ -67,7 +67,31 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first, second)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0], ((str(self.path),), {"use_cuda": False}))
-        self.assertEqual(DEFAULT_MODEL_PATH, "/opt/tts/ru_RU-dmitri-medium.onnx")
+        self.assertEqual(DEFAULT_MODEL_PATH, "/opt/tts/ru_RU-irina-medium.onnx")
+
+    async def test_warmup_exercises_real_synthesis_path_once(self):
+        spoken = []
+        speech = SpeechSynthesizer(str(self.path))
+        speech._voice = self.fake_voice(spoken)
+        first = await speech.warmup()
+        second = await speech.warmup()
+        self.assertEqual(first, second)
+        self.assertEqual(first["voice"], "ru_RU-irina-medium")
+        self.assertEqual(spoken, ["Я готова помочь."])
+
+    async def test_failed_warmup_never_reports_ready_on_retry(self):
+        def malformed(text, output):
+            output.setnchannels(2)
+            output.setsampwidth(2)
+            output.setframerate(22050)
+            output.writeframes(b"\0" * 400)
+
+        speech = SpeechSynthesizer(str(self.path))
+        speech._voice = types.SimpleNamespace(synthesize_wav=malformed)
+        for _ in range(2):
+            with self.assertRaises(SpeechError):
+                await speech.warmup()
+        self.assertFalse(speech._warmed)
 
     async def test_missing_model_never_triggers_download_or_loader(self):
         module = types.SimpleNamespace(PiperVoice=types.SimpleNamespace(load=lambda *a, **k: self.fail("No model download or loader should run")))

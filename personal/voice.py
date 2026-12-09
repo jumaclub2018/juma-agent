@@ -13,6 +13,7 @@ import logging
 import math
 import re
 import threading
+import time
 import wave
 from pathlib import Path
 from typing import Any
@@ -159,10 +160,19 @@ class VoiceTranscriber:
             raise VoiceError("Голосовое сообщение пустое. Запиши его ещё раз.")
         if len(audio) > MAX_AUDIO_BYTES:
             raise VoiceError("Голосовое слишком большое. Пришли запись короче трёх минут.")
-        async with self._semaphore:
-            if self.openai_key:
-                return await self._cloud_transcribe(audio, filename)
-            return await asyncio.to_thread(self._local_transcribe, audio)
+        started = time.perf_counter()
+        ok = False
+        try:
+            async with self._semaphore:
+                if self.openai_key:
+                    result = await self._cloud_transcribe(audio, filename)
+                else:
+                    result = await asyncio.to_thread(self._local_transcribe, audio)
+                ok = True
+                return result
+        finally:
+            LOG.info("voice_timing backend=%s elapsed_ms=%d ok=%s", self.backend,
+                     round((time.perf_counter() - started) * 1000), ok)
 
     async def _cloud_transcribe(self, audio: bytes, filename: str) -> str:
         # Do not let a caller provide a path or multipart header syntax.

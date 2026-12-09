@@ -19,6 +19,7 @@ from personal.engine import Engine, Outcome
 from personal.store import Store
 from personal.voice import VoiceError, VoiceTranscriber
 from personal.business import BusinessChats, RoutedMessenger, BUSINESS_UPDATES, available_alias
+from personal.phone import call_page_url, valid_call_contact
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -76,9 +77,20 @@ class Bot:
         try:
             r = await self.client.post(f"https://api.telegram.org/bot{self.token}/{method}", json=data or {}, timeout=timeout)
             body = r.json()
+            if not isinstance(body, dict):
+                raise ValueError("Invalid Telegram response")
             if not r.is_success or not body.get("ok"):
                 # Never place the URL (which includes a token) or provider body in logs.
-                raise ConnectorError(f"Telegram не выполнил действие (код {r.status_code}).", uncertain=method == "sendMessage" and r.status_code >= 500)
+                status = body.get("error_code") if type(body.get("error_code")) is int else r.status_code
+                error = ConnectorError(f"Telegram не выполнил действие (код {status}).", uncertain=method == "sendMessage" and (r.status_code >= 500 or status >= 500))
+                description = str(body.get("description", "")).upper()
+                known = ("BUSINESS_PEER_USAGE_MISSING", "BUSINESS_CONNECTION_INVALID", "BUSINESS_PEER_INVALID", "BOT_ACCESS_FORBIDDEN")
+                error.telegram_code = next((code for code in known if code in description), "")
+                if not error.telegram_code:
+                    error.telegram_code = ("BUSINESS_CONNECTION_INVALID" if "BUSINESS CONNECTION NOT FOUND" in description else
+                                           "CHAT_NOT_FOUND" if "CHAT NOT FOUND" in description else
+                                           "RATE_LIMITED" if status == 429 else "FORBIDDEN" if status == 403 else "")
+                raise error
             return body.get("result")
         except (httpx.HTTPError, ValueError):
             raise ConnectorError("Telegram временно недоступен.", uncertain=method == "sendMessage")
@@ -97,7 +109,9 @@ class Bot:
         Delivery failures are handled by present(), independently of the already
         recorded result of the user's action.
         """
+        started = time.perf_counter()
         audio = await self.speech.synthesize(text)
+        LOG.info("speech_timing channel=telegram elapsed_ms=%d", round((time.perf_counter() - started) * 1000))
         if not isinstance(audio, bytes) or not audio or len(audio) > 20 * 1024 * 1024:
             raise ConnectorError("Не удалось подготовить голосовой ответ.")
         try:
@@ -180,6 +194,9 @@ class Bot:
                 self.store.set_state("web_probe", {"version": VERSION, "checked_at": time.time(), **self.integration["web"]})
         if hasattr(self.engine, "set_capabilities"):
             self.engine.set_capabilities(self.integration)
+        personal_status = await self.business.refresh_known_connection()
+        LOG.info("telegram_connection_check status=%s chats=%d can_reply=%s", personal_status.get("status"),
+                 int(personal_status.get("chat_count", 0)), bool(personal_status.get("can_reply")))
         # Log availability only; connector dictionaries may contain account IDs.
         LOG.info("integration_check %s", json.dumps({"bot_username": self.username,
             **{name: {"status": state.get("status", "unavailable")} for name, state in self.integration.items()}}, ensure_ascii=False))
@@ -194,6 +211,7 @@ class Bot:
                     {"command": "notes", "description": "Заметки и идеи"},
                     {"command": "history", "description": "История поручений"},
                     {"command": "settings", "description": "Настройки и подключения"}]
+        commands.append({"command": "contact", "description": "Выбрать адресата в Telegram"})
         await self.api("setMyCommands", {"commands": commands, "scope": {"type": "chat", "chat_id": self.owner}})
         menu_button = {"type": "web_app", "text": "Помощник", "web_app": {"url": self.web.public_url}} if self.web else {"type": "commands"}
         await self.api("setChatMenuButton", {"chat_id": self.owner, "menu_button": menu_button})
@@ -272,6 +290,10 @@ class Bot:
             except ConnectorError: pass
             return await self.callback(cb.get("data", ""))
         m = update["message"]
+        if m.get("users_shared"):
+            result = self.business.accept_shared_users(m)
+            await self.say(result["text"])
+            return result["text"]
         if m.get("chat_shared"):
             shared = m["chat_shared"]
             if shared.get("request_id") != 7301: return "Неизвестный выбор группы"
@@ -305,6 +327,8 @@ class Bot:
         command = text.split(" ", 1)[0].split("@")[0]
         if text == "/start group":
             await self.select_group(); return "Выбор группы"
+        if text == "/start contact" or command == "/contact":
+            await self.select_contact(); return "Выбор адресата"
         if command in ("/start", "/help"):
             if self.web:
                 await self.open_web()
@@ -349,7 +373,9 @@ class Bot:
         if not text:
             await self.say("Пока принимаю голосовые и текст. Напиши, что нужно сделать с этим файлом.")
             return "Нужно текстовое поручение"
+        engine_started = time.perf_counter()
         outcome = await self.engine.run(update["update_id"], text)
+        LOG.info("turn_timing channel=telegram engine_ms=%d outcome=%s", round((time.perf_counter() - engine_started) * 1000), outcome.kind)
         await self.present(outcome, m.get("message_id"), as_voice=bool(m.get("voice") or m.get("audio")))
         if outcome.kind == "error":
             # Keep failures as failures in the user-visible command journal.
@@ -358,6 +384,19 @@ class Bot:
         return outcome.text
 
     async def present(self, outcome, message_id=None, as_voice=False):
+        contacts = [item for value in (getattr(outcome, "call_contacts", None) or [])[:3]
+                    if (item := valid_call_contact(value)) is not None]
+        if contacts:
+            buttons = []
+            if self.web:
+                for contact in contacts:
+                    link = call_page_url(self.web.public_url, contact)
+                    if link:
+                        buttons.append([{"text": "☎ Позвонить · " + contact["name"][:38], "url": link}])
+            await self.reply_text_fallback(outcome.text, {"inline_keyboard": buttons} if buttons else None)
+            if as_voice and self.voice_replies_enabled():
+                await self.try_voice_reply("Нашла телефон. Номер и кнопку «Позвонить» отправила в чат." if buttons else "Нашла телефон. Номер отправила в чат.")
+            return
         wants_voice = bool(as_voice and self.store.get_state("voice_replies", True))
         if wants_voice:
             text = outcome.text or "Готово."
@@ -429,7 +468,7 @@ class Bot:
     async def settings_menu(self):
         quiet = self.store.get_state("quiet", True)
         voice_replies = self.store.get_state("voice_replies", True)
-        await self.say("⚙️ Настройки\n\nТекстовые ответы: " + ("тихий режим — отметка 👍" if quiet else "короткое подтверждение") + "\nГолосовые ответы: " + ("включены" if voice_replies else "выключены") + "\nВремя: Москва\nАвтоматические сводки: выключены\n\nЗадачи и заметки сохраняются в помощнике.",
+        await self.say("⚙️ Настройки\n\nТекстовые ответы: " + ("тихий режим — отметка 👍" if quiet else "короткое подтверждение") + "\nГолосовые ответы: " + ("включены" if voice_replies else "выключены") + "\nГолос: Ирина, женский\nВремя: Москва\nАвтоматические сводки: выключены\n\nЗадачи и заметки сохраняются в помощнике.",
           {"inline_keyboard": [[{"text": "Включить короткие ответы" if quiet else "Включить тихий режим", "callback_data": "quiet"}],
           [{"text": "Голосовые ответы: включены 🎙" if voice_replies else "Голосовые ответы: выключены", "callback_data": "voice_replies"}],
           [{"text": "Подключения", "callback_data": "connections"}, {"text": "Чаты", "callback_data": "chats"}],
@@ -437,6 +476,7 @@ class Bot:
         return "Просмотр настроек"
 
     async def chats_menu(self):
+        await self.business.refresh_known_connection()
         targets = self.store.list_targets()
         rows = [f"• {clean_text(t['alias'], 80)} ({t['platform']})" for t in targets]
         personal = self.business.status()
@@ -446,8 +486,11 @@ class Bot:
             setup +
             "\nВ настройках Telegram найди подключение чат-бота к аккаунту (режим секретаря / Telegram для бизнеса). Выбери @" + (self.username or "jumaagent_bot") +
             " и нужные личные чаты. Появятся новые сообщения после подключения; прежняя история не загружается. Автоответы выключены. Текст выбранных сообщений обрабатывается ИИ, когда ты просишь разобрать переписку." +
-            "\n\nДля группы добавь бота, затем напиши от своего аккаунта: /bind Тренеры. В группу он пишет от имени бота." +
-            "\n\nMAX: требуется отдельное подключение бота. Доступ ко всему личному аккаунту MAX не настроен.")
+            "\n\nЕсли аккаунт уже подключён, но нужного человека нет в списке, нажми «Выбрать человека». Выбор сообщает, кому писать; права и доступность отправки Telegram проверяет отдельно." +
+            "\n\nДля группы нажми «Подключить группу». В группу помощник пишет от имени бота." +
+            "\n\nMAX: требуется отдельное подключение бота. Доступ ко всему личному аккаунту MAX не настроен.",
+            {"inline_keyboard": [[{"text": "Выбрать человека", "callback_data": "contact"}],
+                                 [{"text": "Подключить группу", "callback_data": "group"}]]})
 
     async def open_web(self):
         if not self.web:
@@ -465,6 +508,11 @@ class Bot:
               "request_title": True, "user_administrator_rights": rights, "bot_administrator_rights": rights}}]],
              "resize_keyboard": True, "one_time_keyboard": True})
 
+    async def select_contact(self):
+        await self.business.refresh_known_connection()
+        await self.say("Выбери человека в Telegram. Я запомню, кому адресовать твоё поручение. После выбора напиши сообщение заново; ничего автоматически отправлять не буду. Для отправки от твоего имени нужен подключённый личный Telegram и разрешённый диалог.",
+                       self.business.contact_picker())
+
     async def callback(self, data):
         if data == "calendar": return await self.calendar_menu()
         if data == "history": return await self.history_menu()
@@ -475,6 +523,8 @@ class Bot:
             self.store.set_state("voice_replies", not self.store.get_state("voice_replies", True))
             return await self.settings_menu()
         if data == "chats": await self.chats_menu(); return "Просмотр чатов"
+        if data == "contact": await self.select_contact(); return "Выбор адресата"
+        if data == "group": await self.select_group(); return "Выбор группы"
         if data == "connections":
             cal = await self.calendar.probe()
             self.integration["calendar"] = cal
@@ -530,7 +580,7 @@ async def main():
         calendar = GoogleCalendar(client, json.dumps(stored_google) if stored_google else os.getenv("GOOGLE_TOKEN_JSON", ""), os.getenv("GOOGLE_CALENDAR_ID", "primary"))
         messenger = Messenger(client, token, os.getenv("MAX_BOT_TOKEN", ""))
         voice = VoiceTranscriber(client, os.getenv("STT_MODEL_PATH", "/opt/voice-model"), os.getenv("OPENAI_API_KEY", ""))
-        speech = SpeechSynthesizer(model_path=os.getenv("TTS_MODEL_PATH", "/opt/tts/ru_RU-dmitri-medium.onnx"))
+        speech = SpeechSynthesizer(model_path=os.getenv("TTS_MODEL_PATH", "/opt/tts/ru_RU-irina-medium.onnx"))
         engine = Engine(client, store, calendar, messenger, os.getenv("ANTHROPIC_KEY", ""), os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5"))
         bot = Bot(client, store, owner, token, engine, voice, calendar, speech=speech)
         engine.business = bot.business

@@ -6,7 +6,7 @@ passed as a command, a filename, an executable argument, or a URL.
 
 Piper 1.9.0 API: https://github.com/OHF-Voice/piper1-gpl/blob/main/docs/API_PYTHON.md
 Default voice model card:
-https://huggingface.co/rhasspy/piper-voices/blob/main/ru/ru_RU/dmitri/medium/MODEL_CARD
+https://huggingface.co/rhasspy/piper-voices/blob/7e394cbe8861b97c4b4bccbae60f2ce57dcd916f/ru/ru_RU/irina/medium/MODEL_CARD
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Callable, TypeVar
 
 
-DEFAULT_MODEL_PATH = "/opt/tts/ru_RU-dmitri-medium.onnx"
+DEFAULT_MODEL_PATH = "/opt/tts/ru_RU-irina-medium.onnx"
 FFMPEG_PATH = "/usr/bin/ffmpeg"
 MAX_SPEECH_CHARS = 800
 SPEECH_TIMEOUT_SECONDS = 60.0
@@ -83,6 +83,7 @@ class SpeechSynthesizer:
     def __init__(self, model_path: str = DEFAULT_MODEL_PATH) -> None:
         self.model_path = Path(model_path)
         self._voice = None
+        self._warmed = False
         self._lock = asyncio.Lock()
         self._inflight: asyncio.Task | None = None
 
@@ -127,6 +128,10 @@ class SpeechSynthesizer:
 
     def _warmup_sync(self) -> dict:
         self._load_sync()
+        # Initialize phonemization and inference before accepting the first
+        # conversation. Loading weights alone does not exercise either stage.
+        self._synthesize_wav_sync("Я готова помочь.", time.monotonic() + SPEECH_TIMEOUT_SECONDS)
+        self._warmed = True
         return self._ready()
 
     async def _worker(self, operation: Callable[[], T]) -> T:
@@ -160,7 +165,7 @@ class SpeechSynthesizer:
             raise SpeechError("Не успел подготовить голосовой ответ; ответ есть в тексте.") from None
 
     async def warmup(self) -> dict:
-        if self._voice is not None:
+        if self._warmed:
             return self._ready()
         return await self._run(self._warmup_sync)
 

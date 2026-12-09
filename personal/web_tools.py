@@ -61,7 +61,7 @@ class WebTools:
         self.enabled = bool(enabled)
         self.status = "not_checked" if self.enabled and api_key else ("disabled" if not self.enabled else "not_configured")
 
-    async def search(self, query: str) -> dict:
+    async def search(self, query: str, *, include_evidence: bool = False) -> dict:
         if not self.enabled:
             raise ConnectorError("Поиск в интернете выключен.")
         if not self.api_key:
@@ -79,7 +79,14 @@ class WebTools:
             self.status = "unavailable"
             raise
         self.status = "ready"
+        if not include_evidence:
+            result.pop("answer_text", None)
+            result.pop("evidence", None)
         return result
+
+    async def find_business_phone(self, query: str, location: str) -> dict:
+        from .phone import BusinessPhoneFinder
+        return await BusinessPhoneFinder(self).find(query, location)
 
     async def _search(self, query: str) -> dict:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -175,7 +182,7 @@ class WebTools:
             if empty_result and not retrieved:
                 return {"status": "not_found", "text": "По этому запросу подтверждённых результатов не найдено.",
                         "sources": [], "checked_at": now, "read_only": True}
-            paragraphs, cited = [], {}
+            paragraphs, cited, evidence, raw_answer = [], {}, [], []
             for block in content:
                 if block.get("type") != "text" or not isinstance(block.get("text"), str):
                     continue
@@ -193,8 +200,12 @@ class WebTools:
                     if source:
                         cited[source["url"]] = source
                         refs.append(source["url"])
+                        excerpt = citation.get("cited_text")
+                        if isinstance(excerpt, str) and excerpt.strip() and len(evidence) < 24:
+                            evidence.append({**source, "text": excerpt[:1500]})
                 paragraph = block["text"].strip()
                 if paragraph:
+                    raw_answer.append(block["text"])
                     # URLs next to the supported passage survive reprocessing.
                     paragraphs.append(paragraph + (("\n" + "\n".join(dict.fromkeys(refs))) if refs else ""))
             if not paragraphs or not cited:
@@ -207,5 +218,6 @@ class WebTools:
             if missing:
                 text += "\nИсточники:\n" + "\n".join(missing)
             return {"status": "ok", "text": text, "sources": sources, "checked_at": now,
-                    "partial": bool(errors), "read_only": True}
+                    "partial": bool(errors), "read_only": True,
+                    "answer_text": "".join(raw_answer)[:8000], "evidence": evidence}
         raise ConnectorError("Поиск остановлен после нескольких попыток продолжения. Уточни запрос.")

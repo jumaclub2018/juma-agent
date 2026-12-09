@@ -27,6 +27,7 @@ from aiohttp import web
 
 from . import VERSION
 from .voice import VoiceError
+from .phone import valid_call_contact
 
 LOG = logging.getLogger("personal.web")
 COOKIE_NAME = "__Host-personal_session"
@@ -112,6 +113,8 @@ class WebAssistant:
             web.get("/", self._index),
             web.get("/app.js", self._script),
             web.get("/app.css", self._stylesheet),
+            web.get("/call", self._call_page),
+            web.get("/call.js", self._call_script),
             web.get("/healthz", self._health),
             web.get("/readyz", self._health),
             web.get("/api/status", self._status),
@@ -398,8 +401,14 @@ class WebAssistant:
     async def _stylesheet(self, request):
         return self._static("app.css")
 
+    async def _call_page(self, request):
+        return self._static("call.html")
+
+    async def _call_script(self, request):
+        return self._static("call.js")
+
     def _static(self, filename):
-        # Only three fixed file names are reachable. No user-controlled path.
+        # Only fixed file names are reachable. No user-controlled path.
         path = self.static_dir / filename
         if not path.is_file():
             return _error(503, "app_unavailable", "Интерфейс помощника ещё готовится.")
@@ -428,6 +437,16 @@ class WebAssistant:
             except Exception:
                 pass
         business_connected = business.get("status") == "connected"
+        telegram_description = ("Доступны новые сообщения выбранных личных чатов. Отправка зависит от прав подключения."
+                                if business_connected else "Работает бот и явно подключённые чаты. Личные переписки не подключены.")
+        if callable(getattr(service, "diagnose", None)):
+            try:
+                diagnosis = service.diagnose()
+                if isinstance(diagnosis.get("text"), str):
+                    telegram_description = diagnosis["text"][:800]
+            except Exception:
+                pass
+        telegram_verified = business.get("verification") != "unavailable"
         personal_chats = []
         if business_connected and callable(getattr(service, "list_chats", None)):
             try:
@@ -450,11 +469,15 @@ class WebAssistant:
             "connections": {
                 "calendar": {"status": calendar_status, "label": "Google Календарь",
                              "description": "Личные события доступны." if calendar_connected else "Доступ к календарю нужно восстановить."},
-                "telegram": {"status": "connected" if business_connected else "bot_only", "label": "Telegram",
-                             "description": "Доступны новые сообщения выбранных личных чатов. Отправка зависит от прав подключения."
-                             if business_connected else "Работает бот и явно подключённые чаты. Личные переписки не подключены.",
+                "telegram": {"status": "unavailable" if business_connected and not telegram_verified else "connected" if business_connected else "bot_only", "label": "Telegram",
+                             "description": telegram_description,
                              "connected_chats": telegram_count, "personal_chats": max(0, int(business.get("chat_count", 0))),
-                             "can_reply": bool(business_connected and business.get("can_reply")),
+                             "can_reply": bool(business_connected and telegram_verified and business.get("can_reply")),
+                             "reason": business.get("reason", ""),
+                             "connection_state": business.get("connection_state", ""),
+                             "verification": business.get("verification", "not_checked"),
+                             "discovery": business.get("discovery", "not_connected"),
+                             "secretary_mode": self._integration("telegram_business").get("status", "not_checked"),
                              "history": "new_messages_only" if business_connected else "not_available",
                              "automatic_replies": False},
                 "max": {"status": max_status, "label": "MAX", "connected_chats": max_count,
@@ -466,9 +489,11 @@ class WebAssistant:
             "capabilities": {
                 "voice_input": self._integration("voice").get("status") == "ready",
                 "voice_output": bool(getattr(self.bot, "speech", None) and self._integration("speech").get("status") == "ready"),
+                "voice_name": "Ирина", "voice_gender": "female",
                 "ai": self._integration("ai").get("status") == "ready",
                 "personal_telegram": business_connected, "full_telegram_history": False,
                 "personal_max": False, "phone_control": False,
+                "manual_call_links": True,
                 "web_search": web_status == "ready",
             },
             "tasks": self.store.list_tasks(), "notes": self.store.find_notes(),
@@ -649,13 +674,17 @@ class WebAssistant:
             except ValueError:
                 continue
         confirmation = data.get("confirmation")
+        contacts = [item for value in (data.get("call_contacts") or [])[:3]
+                    if (item := valid_call_contact(value)) is not None]
         return {"kind": kind, "text": data["text"][:MAX_TEXT_CHARS],
                 "mutations": max(0, int(data.get("mutations", 0))),
                 "confirmation": confirmation if isinstance(confirmation, str) and len(confirmation) <= 200 else None,
-                "sources": sources}
+                "sources": sources, "call_contacts": contacts}
 
     async def _run_job(self, job, kind, payload):
         turn_id = job["id"]
+        started = time.perf_counter()
+        transcribed = started
         try:
             if self._stopping:
                 self._mark_unknown(turn_id, "Сервис остановлен до начала выполнения. Поручение не повторялось.")
@@ -674,6 +703,7 @@ class WebAssistant:
                     return
                 job = {**job, "transcript": payload, "phase": "processing", "updated_at": time.time()}
                 self._record_job(job)
+                transcribed = time.perf_counter()
             scope = f"web:{job['conversation']}"
             if kind == "confirmation":
                 result = await self.bot.engine.confirm_delete(payload, conversation=scope)
@@ -681,6 +711,9 @@ class WebAssistant:
                 result = await self.bot.engine.run(f"{scope}:{turn_id}", payload, conversation=scope)
             outcome = self._outcome(result)
             self._complete(job, "failed" if outcome["kind"] == "error" else "succeeded", outcome)
+            LOG.info("turn_timing channel=web input=%s stt_ms=%d engine_ms=%d total_ms=%d outcome=%s",
+                     kind, round((transcribed - started) * 1000), round((time.perf_counter() - transcribed) * 1000),
+                     round((time.perf_counter() - started) * 1000), outcome["kind"])
         except asyncio.CancelledError:
             self._mark_unknown(turn_id, "Выполнение прервано. Часть действий могла выполниться; проверь результат перед повтором.")
             raise
@@ -704,12 +737,14 @@ class WebAssistant:
             return _error(409, "speech_busy", "Предыдущий голосовой ответ ещё готовится.")
         self._speech_task = asyncio.create_task(speech.synthesize_wav(text), name="personal-web-speech")
         task = self._speech_task
+        started = time.perf_counter()
         try:
             # A closed browser cannot release Piper's concurrency lock early.
             audio = await asyncio.shield(task)
             if not isinstance(audio, bytes) or len(audio) > MAX_AUDIO_BYTES:
                 raise ValueError()
             self._validate_wav(audio)
+            LOG.info("speech_timing channel=web elapsed_ms=%d", round((time.perf_counter() - started) * 1000))
             return web.Response(body=audio, content_type="audio/wav")
         except asyncio.CancelledError:
             # Consume a later exception without logging model input or secrets.

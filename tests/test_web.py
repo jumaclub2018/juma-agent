@@ -16,6 +16,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from aiohttp.test_utils import TestClient, TestServer
 
 from personal.engine import Outcome
+from personal.business import BusinessChats
+from personal.connectors import ConnectorError
 from personal.store import Store
 from personal.web import COOKIE_NAME, MAX_AUDIO_BYTES, WebAssistant
 
@@ -66,7 +68,9 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
                          "max": {"status": "not_configured"}},
         )
         self.gateway = WebAssistant(self.bot, ORIGIN, ready=lambda: True, static_dir=self.path, shutdown_grace=0.01)
-        self.client = TestClient(TestServer(self.gateway.app))
+        server = TestServer(self.gateway.app)
+        await server.start_server(access_log=None)
+        self.client = TestClient(server)
         await self.client.start_server()
         self.auth = {}
 
@@ -226,6 +230,64 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cross_conversation.status, 409)
         self.engine.run.assert_awaited_once_with(f"web:{conversation}:{turn_id}", "Запиши задачу купить хлеб",
                                                 conversation=f"web:{conversation}")
+        self.bot.api.assert_not_awaited()
+
+    async def test_status_distinguishes_empty_catalogue_verification_failure_and_revocation(self):
+        await self.login()
+        connection = {"id": "secret-business-connection", "user": {"id": OWNER}, "is_enabled": True,
+                      "date": int(time.time()) - 10, "rights": {"can_reply": True}}
+        self.bot.business = BusinessChats(self.store, OWNER, self.bot.api)
+        self.bot.integration["telegram_business"] = {"status": "ready"}
+        await self.bot.business.handle({"business_connection": connection})
+        data = await (await self.client.get("/api/status", headers=self.auth)).json()
+        telegram = data["connections"]["telegram"]
+        self.assertEqual(telegram["status"], "connected")
+        self.assertEqual(telegram["reason"], "chat_not_discovered")
+        self.assertEqual(telegram["discovery"], "no_chats_observed")
+        self.assertEqual(telegram["connection_state"], "active")
+        self.assertEqual(telegram["verification"], "confirmed")
+        self.assertEqual(telegram["personal_chats"], 0)
+        self.assertTrue(telegram["can_reply"])
+        self.assertEqual(telegram["secretary_mode"], "ready")
+        self.assertIn("Аккаунт подключён", telegram["description"])
+        request = self.bot.business.contact_picker()["keyboard"][0][0]["request_users"]
+        self.bot.business.accept_shared_users({"from": {"id": OWNER}, "chat": {"id": OWNER, "type": "private"},
+            "users_shared": {"request_id": request["request_id"], "users": [{"user_id": 987654, "first_name": "Илья"}]}})
+        self.bot.api.side_effect = ConnectorError("private-provider-response")
+        await self.bot.business.refresh_known_connection()
+        data = await (await self.client.get("/api/status", headers=self.auth)).json()
+        telegram = data["connections"]["telegram"]
+        self.assertEqual(telegram["status"], "unavailable")
+        self.assertEqual(telegram["connection_state"], "verification_unavailable")
+        self.assertEqual(telegram["reason"], "verification_unavailable")
+        self.assertFalse(telegram["can_reply"])
+        self.assertEqual(telegram["personal_chats"], 1)
+        self.assertEqual(telegram["connected_chats"], 1)
+        self.assertEqual([chat["alias"] for chat in data["chats"]], ["Илья"])
+        serialized = json.dumps(data)
+        for secret in ("secret-business-connection", "private-provider-response", "987654"):
+            self.assertNotIn(secret, serialized)
+        await self.bot.business.handle({"business_connection": {**connection, "is_enabled": False}})
+        data = await (await self.client.get("/api/status", headers=self.auth)).json()
+        self.assertEqual(data["connections"]["telegram"]["reason"], "connection_disabled")
+        self.assertFalse(data["capabilities"]["personal_telegram"])
+        self.assertEqual(data["connections"]["telegram"]["personal_chats"], 0)
+        self.assertEqual(data["chats"], [])
+        self.engine.run.assert_not_awaited()
+
+    async def test_status_does_not_confuse_mark_read_permission_with_permission_to_send(self):
+        await self.login()
+        self.bot.business = BusinessChats(self.store, OWNER, self.bot.api)
+        await self.bot.business.handle({"business_connection": {
+            "id": "secret-business-connection", "user": {"id": OWNER}, "is_enabled": True,
+            "date": int(time.time()) - 10, "rights": {"can_read_messages": True}}})
+        data = await (await self.client.get("/api/status", headers=self.auth)).json()
+        telegram = data["connections"]["telegram"]
+        self.assertEqual(telegram["status"], "connected")
+        self.assertFalse(telegram["can_reply"])
+        self.assertEqual(telegram["reason"], "reply_permission_missing")
+        self.assertIn("право отвечать", telegram["description"])
+        self.assertFalse(data["capabilities"]["full_telegram_history"])
         self.bot.api.assert_not_awaited()
 
     async def test_pending_turn_persisted_before_execution_and_no_second_job(self):
