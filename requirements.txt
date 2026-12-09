@@ -1,9 +1,2 @@
-anthropic
-python-telegram-bot[job-queue]
-psycopg2-binary
-requests
-instagrapi
-pyotp
-google-api-python-client
-google-auth-oauthlib
-google-auth-httplib2
+httpx==0.28.1
+faster-whisper==1.2.1
