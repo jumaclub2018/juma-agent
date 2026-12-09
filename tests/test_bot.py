@@ -4,7 +4,7 @@ import time
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 
@@ -149,6 +149,43 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-account-id", output)
         self.engine.run.assert_not_awaited()
         self.assertNotIn("sendMessage", [c.args[0] for c in self.bot.api.await_args_list])
+
+    async def test_configured_yandex_can_attempt_first_reply_without_ready_claim(self):
+        self.enable_speech()
+        self.speech.can_speak = Mock(return_value=True)
+        self.bot.integration['speech'] = {'status': 'configured', 'backend': 'yandex_speechkit'}
+        self.assertTrue(self.bot.voice_replies_enabled())
+        await self.bot.present(Outcome('answer', 'Привет, я слушаю.'), 11, as_voice=True)
+        self.speech.synthesize.assert_awaited_once_with('Привет, я слушаю.')
+        self.speech.can_speak.return_value = False
+        self.assertFalse(self.bot.voice_replies_enabled())
+
+    async def test_account_startup_checks_saved_login_without_requesting_code(self):
+        account = types.SimpleNamespace(
+            connect=AsyncMock(return_value={'connected': True, 'status': 'connected'}),
+            refresh_directory=AsyncMock(side_effect=ConnectorError('Каталог пока недоступен')),
+            status=Mock(return_value={'connected': True, 'status': 'connected', 'directory_count': 0}),
+            start_login=AsyncMock(),
+        )
+        self.bot.telegram_account = account
+        result = await self.bot.initialize_account()
+        self.assertEqual(self.store.get_state('telegram_transport'), 'account')
+        self.assertTrue(result['connected'])
+        account.start_login.assert_not_awaited()
+        self.bot.api.assert_not_awaited()
+        self.engine.run.assert_not_awaited()
+
+    async def test_connections_shows_selected_account_without_business_confusion(self):
+        self.store.set_state('telegram_transport', 'account')
+        self.bot.telegram_account = types.SimpleNamespace(status=Mock(return_value={
+            'connected': True, 'status': 'connected', 'directory_count': 17}))
+        self.bot.integration['speech'] = {'status': 'configured', 'backend': 'yandex_speechkit'}
+        await self.bot.callback('connections')
+        text = self.bot.api.await_args.args[1]['text']
+        self.assertIn('подключён, 17 диалогов', text)
+        self.assertNotIn('Личный Telegram: не подключён', text)
+        self.assertIn('проверится при первом ответе', text)
+        self.engine.run.assert_not_awaited()
 
     async def test_voice_input_receives_voice_even_in_quiet_mode(self):
         self.enable_speech()

@@ -99,6 +99,23 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.api.await_args.args[1]['business_connection_id'], 'conn')
         base.send.assert_not_awaited()
 
+    async def test_account_send_keeps_journal_key_and_never_falls_back(self):
+        base = type('Base', (), {'send': AsyncMock()})()
+        account = type('Account', (), {'send': AsyncMock(return_value={'ok': True, 'message_id': 9, 'sent_as': 'owner'})})()
+        router = RoutedMessenger(base, self.chats, account)
+        result = await router.send('telegram', 'account:user:200', 'До завтра', action_key='journal:turn-1')
+        self.assertEqual(result['sent_as'], 'owner')
+        account.send.assert_awaited_once_with('account:user:200', 'До завтра', action_key='journal:turn-1')
+        account.send.side_effect = ConnectorError('Отправка не подтверждена', uncertain=True)
+        with self.assertRaises(ConnectorError) as error:
+            await router.send('telegram', 'account:user:200', 'До завтра', action_key='journal:turn-2')
+        self.assertTrue(error.exception.uncertain)
+        base.send.assert_not_awaited()
+        self.api.assert_not_awaited()
+        with self.assertRaises(ConnectorError):
+            await RoutedMessenger(base, self.chats).send('telegram', 'account:user:200', 'До завтра')
+        base.send.assert_not_awaited()
+
     async def test_unbound_groups_are_not_cached(self):
         group = {'message_id': 1, 'date': int(time.time()), 'chat': {'id': -22, 'type': 'supergroup'},
                  'from': {'id': 300, 'first_name': 'Анна'}, 'text': 'Сообщение'}

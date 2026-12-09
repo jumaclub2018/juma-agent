@@ -60,7 +60,7 @@ function descendants(root) { return [root, ...root.children.flatMap(descendants)
 function byTag(root, tag) { return descendants(root).find((element) => element.tagName === tag.toUpperCase()); }
 function byButton(root, label) { return descendants(root).find((element) => element.tagName === "BUTTON" && element.textContent === label); }
 
-function harness({ configure, decode } = {}) {
+function harness({ configure, decode, provider = "yandex_speechkit", settings = {} } = {}) {
   const calls = [], notices = [], audio = { unlocks: 0, plays: 0, decodes: 0, contexts: [] };
   let refreshes = 0;
   class Context {
@@ -98,8 +98,8 @@ function harness({ configure, decode } = {}) {
   const api = async (url, options) => {
     assert.ok(url.startsWith("/api/"), "API calls stay same-origin");
     calls.push({ url, options });
-    if (url === "/api/voice-settings/voices") return { voices: [
-      { id: "female_one", name: '<img src=x onerror="steal()">', gender: "female" },
+    if (url === "/api/voice-settings/voices") return { verified: false, voices: [
+      { id: options.body.provider === "yandex_speechkit" ? "sofia" : "female_one", name: '<img src=x onerror="steal()">', gender: "female" },
       { id: "male_one", name: "Male", gender: "male" },
       { id: "../../bad", name: "Invalid ID", gender: "female" },
       { id: "unknown", name: "Unlabelled" },
@@ -111,11 +111,16 @@ function harness({ configure, decode } = {}) {
   sandbox.JumaVoiceSettings.render(list, { voice_settings: {
     provider: "piper", status: "ready", voice_name: "Ирина", gender: "female",
     cloud: { status: "not_configured", configured: false },
+    yandex: { status: "not_configured", configured: false },
+    default_setup_provider: "yandex_speechkit", ...settings,
   } }, { api, refreshStatus: async () => { refreshes += 1; },
     showNotice: (...args) => notices.push(args), safeMessage: (_, fallback) => fallback });
+  const sections = descendants(list).filter((element) => element.tagName === "DETAILS");
+  const section = sections[provider === "elevenlabs" ? 1 : 0];
   return { list, calls, notices, audio, sandbox, get refreshes() { return refreshes; },
-    key: byTag(list, "input"), voices: byTag(list, "select"),
-    load: byButton(list, "Показать женские голоса"), enable: byButton(list, "Включить и послушать") };
+    sections, section, key: byTag(section, "input"), voices: byTag(section, "select"),
+    load: byButton(section, provider === "elevenlabs" ? "Показать женские голоса" : "Обновить список голосов Яндекса"),
+    enable: byButton(section, "Включить и послушать") };
 }
 
 test("render and voice inspection do not activate; female names remain literal text", async () => {
@@ -123,14 +128,23 @@ test("render and voice inspection do not activate; female names remain literal t
   assert.equal(ui.calls.length, 0);
   assert.equal(ui.audio.contexts.length, 0);
   assert.equal(ui.key.type, "password");
+  assert.equal(ui.voices.options.length, 2);
+  assert.equal(ui.voices.value, "sofia");
+  assert.deepEqual(ui.voices.options.map((voice) => voice.value), ["sofia", "vera"]);
+  assert.equal(ui.enable.hidden, false);
+  assert.equal(ui.sections[0].open, true);
+  assert.equal(ui.sections[1].open, false);
+  assert.match(ui.section.textContent, /не проверяет ключ/);
+  assert.match(ui.sections[1].textContent, /Доступность ElevenLabs зависит от региона/);
   ui.key.value = KEY;
   await ui.load.click();
   assert.equal(ui.calls.length, 1);
   assert.equal(ui.calls[0].url, "/api/voice-settings/voices");
-  assert.equal(ui.calls[0].options.body.api_key, KEY);
+  assert.equal(ui.calls[0].options.body.provider, "yandex_speechkit");
+  assert.equal(ui.calls[0].options.body.api_key, "", "Static catalogue never needs the entered secret");
   assert.equal(ui.voices.options.length, 1);
   assert.equal(ui.voices.options[0].textContent, '<img src=x onerror="steal()">');
-  assert.equal(ui.voices.value, "female_one");
+  assert.equal(ui.voices.value, "sofia");
   assert.equal(ui.enable.hidden, false);
   assert.equal(ui.audio.plays, 0);
   assert.equal(ui.calls.some((call) => call.url.includes("configure")), false);
@@ -142,7 +156,8 @@ test("explicit activation uses the returned audition once and clears the passwor
   await ui.load.click();
   await ui.enable.click();
   assert.equal(ui.calls.filter((call) => call.url === "/api/voice-settings/configure").length, 1);
-  assert.equal(ui.calls.at(-1).options.body.voice_id, "female_one");
+  assert.equal(ui.calls.at(-1).options.body.voice_id, "sofia");
+  assert.equal(ui.calls.at(-1).options.body.provider, "yandex_speechkit");
   assert.equal(ui.calls.at(-1).options.body.api_key, KEY);
   assert.equal(ui.calls.some((call) => call.url === "/api/speech"), false, "Do not buy another preview");
   assert.equal(ui.audio.plays, 1);
@@ -150,6 +165,69 @@ test("explicit activation uses the returned audition once and clears the passwor
   assert.equal(ui.refreshes, 1);
   assert.equal(ui.notices.filter(([text]) => text.includes("голос сохранён")).length, 1);
   assert.ok(ui.audio.contexts.every((context) => context.closed));
+});
+
+test("Yandex can activate Vera directly without pretending static choices verified the key", async () => {
+  const ui = harness();
+  ui.key.value = KEY;
+  ui.voices.value = "vera";
+  await ui.enable.click();
+  assert.equal(ui.calls.length, 1);
+  assert.equal(ui.calls[0].url, "/api/voice-settings/configure");
+  assert.equal(ui.calls[0].options.body.provider, "yandex_speechkit");
+  assert.equal(ui.calls[0].options.body.voice_id, "vera");
+  assert.equal(ui.calls[0].options.body.api_key, KEY);
+  assert.equal(ui.audio.plays, 1);
+  assert.equal(ui.key.value, "");
+});
+
+test("configured Yandex shows honest first-response verification and reuses saved key", async () => {
+  const ui = harness({ settings: {
+    provider: "yandex_speechkit", status: "configured", voice_name: "Вера",
+    yandex: { status: "configured", configured: true, enabled: true, verified: false, voice_id: "vera" },
+  } });
+  assert.match(ui.list.textContent, /доступ проверится при первом голосовом ответе/);
+  assert.match(ui.section.textContent, /Ключ сохранён/);
+  assert.equal(ui.voices.value, "vera");
+  assert.equal(ui.calls.length, 0);
+  await ui.enable.click();
+  assert.equal(ui.calls[0].options.body.api_key, "");
+  assert.equal(ui.calls[0].options.body.voice_id, "vera");
+  assert.equal(ui.calls[0].options.body.provider, "yandex_speechkit");
+});
+
+test("ElevenLabs remains optional and provider-specific, without mixing credentials or voices", async () => {
+  const ui = harness({ provider: "elevenlabs" });
+  assert.equal(ui.section.open, false);
+  assert.match(ui.section.textContent, /Дополнительные настройки/);
+  assert.equal(ui.voices.options.length, 0);
+  assert.equal(ui.enable.hidden, true);
+  ui.key.value = KEY;
+  await ui.load.click();
+  assert.equal(ui.calls[0].options.body.provider, "elevenlabs");
+  assert.equal(ui.calls[0].options.body.api_key, KEY);
+  assert.equal(ui.voices.options.length, 1);
+  assert.equal(ui.voices.value, "female_one");
+  assert.equal(ui.voices.options[0].textContent, '<img src=x onerror="steal()">');
+  await ui.enable.click();
+  assert.equal(ui.calls[1].options.body.provider, "elevenlabs");
+  assert.equal(ui.calls[1].options.body.voice_id, "female_one");
+  assert.equal(ui.calls[1].options.body.api_key, KEY);
+  assert.equal(ui.key.value, "");
+  assert.equal(ui.audio.plays, 1);
+  assert.equal(ui.calls.some((call) => call.url === "/api/speech"), false);
+});
+
+test("failed activation clears the secret and never announces that the voice was saved", async () => {
+  const ui = harness({ configure: () => { throw new Error("Unavailable"); } });
+  ui.key.value = KEY;
+  await ui.enable.click();
+  assert.equal(ui.key.value, "");
+  assert.equal(ui.enable.disabled, false);
+  assert.equal(ui.audio.plays, 0);
+  assert.equal(ui.notices.some(([text]) => text.includes("голос сохранён")), false);
+  assert.equal(ui.calls.length, 1);
+  assert.equal(ui.refreshes, 1);
 });
 
 test("stop during pending configure settles, and a late response cannot play or claim success", async () => {

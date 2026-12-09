@@ -5,6 +5,11 @@ __pycache__
 *.sqlite*
 elevenlabs.json
 .elevenlabs-*
+yandex_speech.json
+.yandex-speech-*
+telegram_account.json
+.telegram-account-*
+*.session*
 .env*
 logs
 tools

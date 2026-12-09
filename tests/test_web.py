@@ -52,7 +52,8 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.path = Path(self.tmp.name)
         for name, content in (("index.html", "<!doctype html><title>Помощник</title>"),
                               ("app.js", "'use strict';"), ("speech-player.js", "'use strict';"),
-                              ("voice-settings.js", "'use strict';"), ("app.css", "body{color:black}")):
+                              ("voice-settings.js", "'use strict';"), ("telegram-account.js", "'use strict';"),
+                              ("app.css", "body{color:black}")):
             (self.path / name).write_text(content)
         self.store = Store(self.path / "personal.sqlite3")
         self.engine = types.SimpleNamespace(
@@ -565,6 +566,164 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.integration["speech"], original)
         self.assertNotIn("synthetic-private-key", await response.text())
         cloud.take_preview.assert_not_called()
+
+    def install_yandex(self):
+        status = {'status': 'ready', 'configured': True, 'enabled': True, 'verified': True,
+                  'voice_name': 'Софья', 'gender': 'female', 'backend': 'yandex_speechkit'}
+        yandex = types.SimpleNamespace(
+            voices=Mock(return_value={'verified': False, 'voices': [{'id': 'sofia', 'name': 'Софья', 'gender': 'female'}]}),
+            configure=AsyncMock(return_value=status), take_preview=Mock(return_value=wav_bytes()),
+        )
+        self.bot.speech.yandex = yandex
+        self.bot.speech.get_provider = Mock(side_effect=lambda provider: yandex if provider == 'yandex_speechkit' else self.bot.speech.cloud)
+        self.bot.speech.select_provider = Mock(return_value={'provider': 'yandex_speechkit', **status})
+        self.bot.speech.config_status = Mock(return_value={'provider': 'yandex_speechkit', **status, 'yandex': status})
+        self.bot.speech.can_speak = Mock(return_value=True)
+        return yandex
+
+    async def test_yandex_voice_choices_are_static_and_keys_are_provider_scoped(self):
+        cloud = self.install_cloud()
+        yandex = self.install_yandex()
+        await self.login()
+        response = await self.client.post('/api/voice-settings/voices', headers=self.auth,
+            json={'provider': 'yandex_speechkit', 'api_key': ''})
+        self.assertEqual(response.status, 200)
+        self.assertFalse((await response.json())['verified'])
+        yandex.voices.assert_called_once()
+        cloud.inspect_key.assert_not_awaited()
+        response = await self.client.post('/api/voice-settings/configure', headers=self.auth,
+            json={'provider': 'yandex_speechkit', 'api_key': 'synthetic-yandex-secret', 'voice_id': 'sofia'})
+        self.assertEqual(response.status, 200)
+        self.assertNotIn('synthetic-yandex-secret', await response.text())
+        yandex.configure.assert_awaited_once_with('synthetic-yandex-secret', 'sofia')
+        self.bot.speech.select_provider.assert_called_once_with('yandex_speechkit')
+        cloud.configure.assert_not_awaited()
+        self.bot.speech.synthesize_wav.assert_not_awaited()
+        self.engine.run.assert_not_awaited()
+
+    async def test_yandex_failure_does_not_change_selected_provider(self):
+        from personal.yandex_speech import YandexSpeechError
+        self.install_cloud()
+        yandex = self.install_yandex()
+        await self.login()
+        before = dict(self.bot.integration['speech'])
+        yandex.configure.side_effect = YandexSpeechError('invalid_key')
+        response = await self.client.post('/api/voice-settings/configure', headers=self.auth,
+            json={'provider': 'yandex_speechkit', 'api_key': 'synthetic-yandex-secret', 'voice_id': 'vera'})
+        self.assertEqual(response.status, 422)
+        self.assertEqual(self.bot.integration['speech'], before)
+        self.bot.speech.select_provider.assert_not_called()
+        self.assertNotIn('synthetic-yandex-secret', await response.text())
+
+    async def test_yandex_restart_exposes_configured_but_can_attempt_speech(self):
+        self.bot.speech.can_speak = Mock(return_value=True)
+        self.bot.integration['speech'] = {'status': 'configured', 'backend': 'yandex_speechkit'}
+        await self.login()
+        response = await self.client.get('/api/status', headers=self.auth)
+        payload = await response.json()
+        self.assertTrue(payload['capabilities']['voice_output'])
+        self.assertEqual(self.bot.integration['speech']['status'], 'configured')
+
+    def install_account(self):
+        status = {'status': 'configured', 'session_state': 'configured', 'app_configured': True,
+                  'connected': False, 'directory_count': 0, 'directory_complete': False}
+        account = types.SimpleNamespace(status=Mock(side_effect=lambda: dict(status)))
+        for name in ('configure_app', 'start_login', 'submit_code', 'submit_password', 'cancel_login',
+                     'connect', 'refresh_directory', 'logout'):
+            setattr(account, name, AsyncMock(side_effect=lambda *args: dict(status)))
+        self.bot.telegram_account = account
+        return account, status
+
+    async def test_account_setup_all_actions_require_owner_origin_and_csrf(self):
+        account, _ = self.install_account()
+        actions = {'configure': {'api_id': 123, 'api_hash': 'a' * 32}, 'start': {'phone': '+79990000000'},
+                   'code': {'code': '12345'}, 'password': {'password': 'synthetic-password'},
+                   'cancel': {}, 'connect': {}, 'refresh': {}, 'logout': {}}
+        for action, body in actions.items():
+            response = await self.client.post('/api/telegram-account/' + action, json=body, headers={'Origin': ORIGIN})
+            self.assertEqual(response.status, 401)
+        await self.login()
+        for action, body in actions.items():
+            for headers in ({'Cookie': self.auth['Cookie'], 'Origin': ORIGIN},
+                            {**self.auth, 'Origin': 'https://other.example'}):
+                response = await self.client.post('/api/telegram-account/' + action, json=body, headers=headers)
+                self.assertEqual(response.status, 403)
+        for name in ('configure_app', 'start_login', 'submit_code', 'submit_password', 'cancel_login', 'connect', 'refresh_directory', 'logout'):
+            getattr(account, name).assert_not_awaited()
+        self.engine.run.assert_not_awaited()
+
+    async def test_account_login_steps_stay_out_of_model_and_select_transport_after_verified_login(self):
+        account, status = self.install_account()
+        await self.login()
+        steps = [('configure', {'api_id': 123, 'api_hash': 'a' * 32}),
+                 ('start', {'phone': '+79990000000'}), ('code', {'code': '12345'})]
+        for action, body in steps:
+            response = await self.client.post('/api/telegram-account/' + action, json=body, headers=self.auth)
+            self.assertEqual(response.status, 200)
+            for secret in ('a' * 32, '+79990000000', '12345'):
+                self.assertNotIn(secret, await response.text())
+            self.assertIsNone(self.store.get_state('telegram_transport'))
+        status.update(status='connected', session_state='connected', connected=True, directory_count=9)
+        response = await self.client.post('/api/telegram-account/password', json={'password': 'synthetic-password'}, headers=self.auth)
+        self.assertEqual(response.status, 200)
+        self.assertNotIn('synthetic-password', await response.text())
+        self.assertEqual(self.store.get_state('telegram_transport'), 'account')
+        account.submit_password.assert_awaited_once_with('synthetic-password')
+        self.engine.run.assert_not_awaited()
+        self.bot.api.assert_not_awaited()
+        account.start_login.assert_awaited_once()
+
+    async def test_account_logout_never_reverts_to_business_sender(self):
+        account, status = self.install_account()
+        self.store.set_state('telegram_transport', 'account')
+        await self.login()
+        response = await self.client.post('/api/telegram-account/logout', json={}, headers=self.auth)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.store.get_state('telegram_transport'), 'account')
+        payload = await (await self.client.get('/api/status', headers=self.auth)).json()
+        self.assertEqual(payload['connections']['telegram']['transport'], 'account')
+        self.assertFalse(payload['connections']['telegram']['can_reply'])
+        self.assertFalse(payload['capabilities']['personal_telegram'])
+        account.logout.assert_awaited_once()
+
+    async def test_account_error_is_safe_and_does_not_invoke_engine(self):
+        from personal.telegram_account import TelegramAccountError
+        account, _ = self.install_account()
+        account.submit_code.side_effect = TelegramAccountError('owner_mismatch')
+        await self.login()
+        response = await self.client.post('/api/telegram-account/code', json={'code': '12345'}, headers=self.auth)
+        self.assertEqual(response.status, 422)
+        self.assertNotIn('12345', await response.text())
+        self.assertEqual((await response.json())['error'], 'owner_mismatch')
+        self.assertIsNone(self.store.get_state('telegram_transport'))
+        self.engine.run.assert_not_awaited()
+
+    async def test_account_connect_selects_transport_even_if_directory_refresh_fails(self):
+        from personal.telegram_account import TelegramAccountError
+        account, status = self.install_account()
+        status.update(status='connected', connected=True)
+        account.refresh_directory.side_effect = TelegramAccountError('directory_unavailable')
+        await self.login()
+        response = await self.client.post('/api/telegram-account/connect', json={}, headers=self.auth)
+        self.assertEqual(response.status, 422)
+        self.assertEqual(self.store.get_state('telegram_transport'), 'account')
+
+    async def test_account_parallel_setup_is_rejected_without_repeating_request(self):
+        account, _ = self.install_account()
+        started, finish = asyncio.Event(), asyncio.Event()
+        async def starting(*args):
+            started.set(); await finish.wait()
+            return account.status()
+        account.start_login.side_effect = starting
+        await self.login()
+        task = asyncio.create_task(self.client.post('/api/telegram-account/start',
+            json={'phone': '+79990000000'}, headers=self.auth))
+        await started.wait()
+        second = await self.client.post('/api/telegram-account/start', json={'phone': '+79990000000'}, headers=self.auth)
+        self.assertEqual(second.status, 409)
+        finish.set()
+        self.assertEqual((await task).status, 200)
+        account.start_login.assert_awaited_once()
 
 
 class WebConfigurationTests(unittest.TestCase):

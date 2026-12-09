@@ -106,6 +106,7 @@ class WebAssistant:
         self._pending_id: str | None = None
         self._speech_task: asyncio.Task | None = None
         self._voice_config_lock = asyncio.Lock()
+        self._telegram_config_lock = asyncio.Lock()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self._stopping = False
@@ -116,6 +117,7 @@ class WebAssistant:
             web.get("/app.js", self._script),
             web.get("/speech-player.js", self._speech_script),
             web.get("/voice-settings.js", self._voice_settings_script),
+            web.get("/telegram-account.js", self._telegram_account_script),
             web.get("/app.css", self._stylesheet),
             web.get("/call", self._call_page),
             web.get("/call.js", self._call_script),
@@ -133,6 +135,7 @@ class WebAssistant:
             web.post("/api/voice-settings/voices", self._voice_choices),
             web.post("/api/voice-settings/configure", self._voice_configure),
             web.post("/api/voice-settings/disable", self._voice_disable),
+            web.post("/api/telegram-account/{action}", self._telegram_account_action),
             web.post("/api/google/configure", self._google_configure),
             web.post("/api/google/start", self._google_start),
             web.get("/oauth/google/callback", self._google_callback),
@@ -411,6 +414,9 @@ class WebAssistant:
     async def _voice_settings_script(self, request):
         return self._static("voice-settings.js")
 
+    async def _telegram_account_script(self, request):
+        return self._static("telegram-account.js")
+
     async def _stylesheet(self, request):
         return self._static("app.css")
 
@@ -443,24 +449,42 @@ class WebAssistant:
         return {"provider": "piper", "status": self._integration("speech").get("status", "unavailable"),
                 "voice_name": "Ирина", "gender": "female", "cloud": {"status": "not_configured"}}
 
-    def _cloud_speech(self):
-        return getattr(getattr(self.bot, "speech", None), "cloud", None)
+    def _speech_provider(self, provider):
+        # A cached pre-1.5 client omits provider and still means ElevenLabs.
+        # Never route a key to another provider merely because UI defaults changed.
+        if not isinstance(provider, str) or provider not in {"elevenlabs", "yandex_speechkit"}:
+            return None
+        speech = getattr(self.bot, "speech", None)
+        if callable(getattr(speech, "get_provider", None)):
+            return speech.get_provider(provider)
+        return getattr(speech, "cloud" if provider == "elevenlabs" else "yandex", None)
+
+    def _can_speak(self):
+        speech = getattr(self.bot, "speech", None)
+        if callable(getattr(speech, "can_speak", None)):
+            return speech.can_speak()
+        return bool(speech and self._integration("speech").get("status") == "ready")
 
     async def _voice_choices(self, request):
         from .cloud_speech import CloudSpeechError
-        data = await self._json(request, {"api_key"})
-        service = self._cloud_speech()
+        from .yandex_speech import YandexSpeechError
+        data = await self._json(request, {"api_key"}, {"provider"})
+        provider = data.get("provider", "elevenlabs")
+        service = self._speech_provider(provider)
         if service is None:
             return _error(503, "voice_setup", "Настройка голоса пока недоступна.")
         try:
-            return web.json_response(await service.inspect_key(data["api_key"]))
-        except CloudSpeechError as exc:
+            choices = service.voices() if provider == "yandex_speechkit" else await service.inspect_key(data["api_key"])
+            return web.json_response(choices)
+        except (CloudSpeechError, YandexSpeechError) as exc:
             return _error(422, exc.code, str(exc))
 
     async def _voice_configure(self, request):
         from .cloud_speech import CloudSpeechError
-        data = await self._json(request, {"api_key", "voice_id"})
-        service = self._cloud_speech()
+        from .yandex_speech import YandexSpeechError
+        data = await self._json(request, {"api_key", "voice_id"}, {"provider"})
+        provider = data.get("provider", "elevenlabs")
+        service = self._speech_provider(provider)
         if service is None:
             return _error(503, "voice_setup", "Настройка голоса пока недоступна.")
         if self._voice_config_lock.locked() or self._speech_task is not None and not self._speech_task.done():
@@ -468,6 +492,9 @@ class WebAssistant:
         async with self._voice_config_lock:
             try:
                 result = await service.configure(data["api_key"], data["voice_id"])
+                speech = getattr(self.bot, "speech", None)
+                if callable(getattr(speech, "select_provider", None)):
+                    result = speech.select_provider(provider)
                 self.bot.integration["speech"] = result
                 preview = service.take_preview()
                 payload = {"voice_settings": self._voice_settings()}
@@ -475,11 +502,12 @@ class WebAssistant:
                     self._validate_wav(preview)
                     payload["preview_wav_base64"] = base64.b64encode(preview).decode("ascii")
                 return web.json_response(payload)
-            except CloudSpeechError as exc:
+            except (CloudSpeechError, YandexSpeechError) as exc:
                 return _error(422, exc.code, str(exc))
 
     async def _voice_disable(self, request):
         from .cloud_speech import CloudSpeechError
+        from .yandex_speech import YandexSpeechError
         await self._json(request, set())
         speech = getattr(self.bot, "speech", None)
         if not callable(getattr(speech, "use_local", None)):
@@ -490,8 +518,65 @@ class WebAssistant:
             try:
                 self.bot.integration["speech"] = await speech.use_local()
                 return web.json_response({"voice_settings": self._voice_settings()})
-            except CloudSpeechError as exc:
+            except (CloudSpeechError, YandexSpeechError) as exc:
                 return _error(422, exc.code, str(exc))
+
+    def _telegram_account_status(self):
+        account = getattr(self.bot, "telegram_account", None)
+        status = account.status() if account is not None else {
+            "status": "not_configured", "session_state": "not_configured",
+            "app_configured": False, "connected": False, "directory_count": 0,
+        }
+        return {**status, "transport_enabled": self.store.get_state("telegram_transport") == "account"}
+
+    async def _telegram_account_action(self, request):
+        from .telegram_account import TelegramAccountError
+        action = request.match_info["action"]
+        fields = {"configure": {"api_id", "api_hash"}, "start": {"phone"},
+                  "code": {"code"}, "password": {"password"}, "cancel": set(),
+                  "connect": set(), "refresh": set(), "logout": set()}
+        if action not in fields:
+            raise web.HTTPNotFound()
+        data = await self._json(request, fields[action])
+        account = getattr(self.bot, "telegram_account", None)
+        if account is None:
+            return _error(503, "telegram_setup", "Подключение аккаунта пока недоступно.")
+        if self._telegram_config_lock.locked():
+            return _error(409, "telegram_busy", "Дождись завершения текущего шага подключения.")
+        async with self._telegram_config_lock:
+            try:
+                if action == "configure":
+                    result = await account.configure_app(data["api_id"], data["api_hash"])
+                elif action == "start":
+                    result = await account.start_login(data["phone"])
+                elif action == "code":
+                    result = await account.submit_code(data["code"])
+                elif action == "password":
+                    result = await account.submit_password(data["password"])
+                elif action == "cancel":
+                    result = await account.cancel_login()
+                elif action == "connect":
+                    result = await account.connect()
+                    if result.get("connected"):
+                        self.store.set_state("telegram_transport", "account")
+                        result = await account.refresh_directory()
+                elif action == "refresh":
+                    result = await account.refresh_directory()
+                else:
+                    result = await account.logout()
+                if result.get("connected"):
+                    # Preserve this preference after disconnect/revocation/logout.
+                    # A Telegram failure must never change the sender to a bot.
+                    self.store.set_state("telegram_transport", "account")
+                self.bot.integration["telegram_account"] = account.status()
+                payload = self._telegram_account_status()
+                for key in ("revoke_state", "revoked", "text"):
+                    if key in result:
+                        payload[key] = result[key]
+                return web.json_response({"telegram_account": payload})
+            except TelegramAccountError as exc:
+                self.bot.integration["telegram_account"] = account.status()
+                return _error(422, exc.reason, str(exc), telegram_account=self._telegram_account_status())
 
     async def _status(self, request):
         targets = self.store.list_targets()
@@ -517,6 +602,12 @@ class WebAssistant:
             except Exception:
                 pass
         telegram_verified = business.get("verification") != "unavailable"
+        account = self._telegram_account_status()
+        account_selected = account.get("transport_enabled")
+        account_connected = bool(account.get("connected"))
+        if account_selected:
+            telegram_description = ("Аккаунт подключён. Называй адресата и текст — сообщения отправляются от твоего имени."
+                                    if account_connected else "Вход в личный аккаунт нужно восстановить в настройках ниже.")
         personal_chats = []
         if business_connected and callable(getattr(service, "list_chats", None)):
             try:
@@ -539,16 +630,18 @@ class WebAssistant:
             "connections": {
                 "calendar": {"status": calendar_status, "label": "Google Календарь",
                              "description": "Личные события доступны." if calendar_connected else "Доступ к календарю нужно восстановить."},
-                "telegram": {"status": "unavailable" if business_connected and not telegram_verified else "connected" if business_connected else "bot_only", "label": "Telegram",
+                "telegram": {"status": ("connected" if account_connected else "unavailable") if account_selected else "unavailable" if business_connected and not telegram_verified else "connected" if business_connected else "bot_only", "label": "Telegram",
                              "description": telegram_description,
-                             "connected_chats": telegram_count, "personal_chats": max(0, int(business.get("chat_count", 0))),
-                             "can_reply": bool(business_connected and telegram_verified and business.get("can_reply")),
+                             "connected_chats": account.get("directory_count", 0) if account_selected else telegram_count,
+                             "personal_chats": account.get("directory_count", 0) if account_selected else max(0, int(business.get("chat_count", 0))),
+                             "can_reply": account_connected if account_selected else bool(business_connected and telegram_verified and business.get("can_reply")),
+                             "transport": "account" if account_selected else "business_bot",
                              "reason": business.get("reason", ""),
                              "connection_state": business.get("connection_state", ""),
                              "verification": business.get("verification", "not_checked"),
                              "discovery": business.get("discovery", "not_connected"),
                              "secretary_mode": self._integration("telegram_business").get("status", "not_checked"),
-                             "history": "new_messages_only" if business_connected else "not_available",
+                             "history": "not_enabled" if account_selected else "new_messages_only" if business_connected else "not_available",
                              "automatic_replies": False},
                 "max": {"status": max_status, "label": "MAX", "connected_chats": max_count,
                         "description": "Доступны подключённые чаты бота. Личные переписки аккаунта недоступны."
@@ -558,11 +651,11 @@ class WebAssistant:
             },
             "capabilities": {
                 "voice_input": self._integration("voice").get("status") == "ready",
-                "voice_output": bool(getattr(self.bot, "speech", None) and self._integration("speech").get("status") == "ready"),
+                "voice_output": self._can_speak(),
                 "voice_name": self._voice_settings().get("voice_name"),
                 "voice_gender": self._voice_settings().get("gender"),
                 "ai": self._integration("ai").get("status") == "ready",
-                "personal_telegram": business_connected, "full_telegram_history": False,
+                "personal_telegram": account_connected if account_selected else business_connected, "full_telegram_history": False,
                 "personal_max": False, "phone_control": False,
                 "manual_call_links": True,
                 "web_search": web_status == "ready",
@@ -570,6 +663,7 @@ class WebAssistant:
             "tasks": self.store.list_tasks(), "notes": self.store.find_notes(),
             "google_oauth": self._google_status(),
             "voice_settings": self._voice_settings(),
+            "telegram_account": account,
             "chats": [{"alias": target.get("alias", ""), "platform": target.get("platform", ""), "kind": "bot"}
                       for target in targets if not str(target.get("chat_id", "")).startswith("business:")] + personal_chats,
             "pending_turn": self._public_job(pending) if pending else None,

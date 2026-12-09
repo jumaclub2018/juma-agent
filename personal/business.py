@@ -501,10 +501,14 @@ class BusinessChats:
 
 
 class RoutedMessenger:
-    def __init__(self, messenger, business):
-        self.messenger, self.business = messenger, business
+    def __init__(self, messenger, business, account=None):
+        self.messenger, self.business, self.account = messenger, business, account
 
-    async def send(self, platform, chat_id, text):
+    async def send(self, platform, chat_id, text, *, action_key=None):
+        if platform == "telegram" and str(chat_id).startswith("account:"):
+            if self.account is None:
+                raise ConnectorError("Нужно подключить личный аккаунт Telegram в настройках помощника.")
+            return await self.account.send(chat_id, text, action_key=action_key)
         if platform == "telegram" and str(chat_id).startswith("business:"):
             return await self.business.send(chat_id, text)
         return await self.messenger.send(platform, chat_id, text)

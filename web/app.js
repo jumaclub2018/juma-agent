@@ -12,6 +12,7 @@
   const state = {
     authenticated: false, csrf: "", status: null, active: false, paused: false,
     mode: "idle", generation: 0, speechGeneration: 0, activeJob: null,
+    awaitingClarification: false,
     pollController: null, postController: null, speechController: null,
     audio: null, stream: null, microphone: null, processor: null, silence: null,
     playback: null, vad: null, cooldownUntil: 0, noiseFloor: 0.004,
@@ -185,9 +186,9 @@
       idle: ["МЕСТО ДЛЯ ТВОИХ ПЛАНОВ", state.paused ? "Продолжим разговор?" : "Что сегодня сделаем?", "Начни разговор или напиши поручение."],
       starting: ["ЕЩЁ МГНОВЕНИЕ", "Подключаю микрофон", "Разреши доступ к микрофону на телефоне."],
       listening: ["Я РЯДОМ", "Слушаю тебя", "Говори спокойно. Я отвечу после небольшой паузы."],
-      processing: ["ПОРУЧЕНИЕ ПРИНЯТО", "Занимаюсь твоим вопросом", "Результат появится здесь, как только будет готов."],
-      synthesizing: ["ОТВЕТ ГОТОВ", "Готовлю голосовой ответ", "Текст уже появился ниже. Озвучку можно остановить."],
-      speaking: ["ОТВЕТ ДЛЯ ТЕБЯ", "Вот что получилось", "Чтобы сказать что-то ещё, нажми «Перебить»."],
+      processing: ["Я РЯДОМ", "Сейчас разберусь", "Можно дождаться ответа здесь."],
+      synthesizing: ["Я РЯДОМ", "Сейчас отвечу", "Ответ уже появился ниже."],
+      speaking: ["ГОВОРЮ С ТОБОЙ", "Слушаю и помогаю", "Чтобы сказать что-то ещё, нажми «Перебить»."],
     }[mode] || ["", "", ""];
     $("voice-card").dataset.mode = mode;
     $("voice-eyebrow").textContent = copy[0]; $("voice-title").textContent = copy[1]; $("voice-description").textContent = copy[2];
@@ -346,7 +347,9 @@
     if (voiced) { vad.voiced += samples.length; vad.silence = 0; }
     else vad.silence += samples.length;
     if (vad.silence >= rate * 0.8 || vad.frames >= rate * MAX_RECORD_SECONDS) {
-      if (vad.voiced < rate * 0.4) { resetVAD(); return; }
+      // Short yes/no answers are expected after a clarification. The server
+      // still applies its no-speech/confidence checks before accepting a turn.
+      if (vad.voiced < rate * (state.awaitingClarification ? 0.16 : 0.4)) { resetVAD(); return; }
       const chunks = vad.chunks, frameCount = vad.frames;
       setMode("processing"); resetVAD();
       const wav = encodeWav(chunks, frameCount, rate);
@@ -525,6 +528,7 @@
       while (!controller.signal.aborted) {
         if (result.status !== "running" && result.outcome) {
           renderJob(result); setActiveJob(null);
+          state.awaitingClarification = result.outcome.kind === "question";
           const replyText = result.outcome.text || "Готово.";
           if (state.active) await speakReply(Array.isArray(result.outcome.call_contacts) && result.outcome.call_contacts.length ?
             "Нашла телефон. Название, адрес и кнопка «Позвонить» на экране." : replyText);
@@ -620,17 +624,19 @@
   function renderConnections(data) {
     const list = $("connections-list"); list.replaceChildren();
     window.JumaVoiceSettings.render(list, data, { api, refreshStatus, showNotice, safeMessage });
+    window.JumaTelegramAccount.render(list, data, { api, refreshStatus, showNotice, safeMessage });
     const names = { calendar: "Google Календарь", telegram: "Telegram", max: "MAX", web: "Интернет" };
     const keys = ["calendar", "telegram", "max"];
     if (data.connections && data.connections.web) keys.push("web");
     for (const key of keys) {
+      if (key === "telegram" && data.telegram_account && data.telegram_account.transport_enabled) continue;
       const connection = data.connections && data.connections[key] || {};
       const [status, connected] = connectionState(connection.status);
       const card = element("article", "connection-card");
       const header = element("div", "connection-card-header");
       const serviceIcon = element("span", `service-icon ${key}`); serviceIcon.append(icon(key === "max" ? "message" : key === "web" ? "external" : key));
       const heading = element("div", "connection-card-heading");
-      heading.append(element("h2", "", connection.label || names[key]), element("span", `connection-status${connected ? " connected" : ""}`, status));
+      heading.append(element("h2", "", key === "telegram" ? "Telegram через бота" : connection.label || names[key]), element("span", `connection-status${connected ? " connected" : ""}`, status));
       header.append(serviceIcon, heading); card.append(header);
       const fallback = key === "calendar" ? "После подключения смогу смотреть планы и записывать встречи." :
         key === "telegram" ? "Этот помощник работает через Telegram. Для действий в чатах нужны отдельные подключения." :
@@ -666,7 +672,11 @@
         details.append(element("p", "", "Открой настройки Telegram и найди раздел подключённых чат-ботов. Выбери @jumaagent_bot и разреши нужные личные диалоги. В разных версиях этот раздел может находиться в «Telegram для бизнеса»."));
         card.append(details);
       }
-      list.append(card);
+      if (key === "telegram") {
+        const advanced = element("details", "setup-details");
+        advanced.append(element("summary", "", "Дополнительное подключение через бота"), card);
+        list.append(advanced);
+      } else list.append(card);
     }
   }
 

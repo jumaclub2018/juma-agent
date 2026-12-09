@@ -39,11 +39,17 @@
   function render(list, data, { api, refreshStatus, showNotice, safeMessage }) {
     const settings = data.voice_settings;
     if (!settings || typeof settings !== "object") return;
-    const cloud = settings.cloud || {}, active = settings.provider === "elevenlabs";
+    const active = ["yandex_speechkit", "elevenlabs"].includes(settings.provider);
+    const providerName = settings.provider === "yandex_speechkit" ? "Яндекс SpeechKit"
+      : settings.provider === "elevenlabs" ? "ElevenLabs" : "базовый голос";
     const card = node("article", "connection-card voice-settings-card");
     card.append(node("h2", "", "Голос помощницы"), node("span", `connection-status${settings.status === "ready" ? " connected" : ""}`,
-      `${String(settings.voice_name || "Ирина")} · ${active ? "ElevenLabs" : "базовый голос"}`));
-    if (active && settings.status !== "ready") card.append(node("p", "setup-hint", "Подключение голоса требует проверки. Проверь ключ и лимит аккаунта ElevenLabs."));
+      `${String(settings.voice_name || "Женский голос")} · ${providerName}`));
+    if (active && settings.status !== "ready") {
+      card.append(node("p", "setup-hint", settings.provider === "yandex_speechkit" && settings.status === "configured"
+        ? "Голос выбран. После перезапуска доступ проверится при первом голосовом ответе."
+        : `Подключение голоса требует проверки. Проверь ключ, доступ и баланс аккаунта ${providerName}.`));
+    }
     card.append(node("p", "", "Выбери женский голос и послушай короткую пробу. Выбор сохранится для следующих разговоров."));
     if (active) {
       const actions = node("div", "message-actions");
@@ -62,60 +68,86 @@
       });
       actions.append(listen, disable); card.append(actions);
     }
-    const details = node("details", "setup-details");
-    details.append(node("summary", "", active ? "Выбрать другой женский голос" : "Подключить естественный голос"));
-    details.append(node("p", "", "Нужен ключ твоего аккаунта ElevenLabs. Текст ответов будет передаваться сервису для озвучивания; используется лимит этого аккаунта."));
-    details.append(node("p", "setup-hint", "В кабинете ElevenLabs открой Developers → API Keys → Create Key. Для помощницы нужны озвучивание текста и чтение списка голосов."));
-    const account = node("a", "text-button", "Открыть ElevenLabs");
-    account.href = "https://elevenlabs.io/app"; account.target = "_blank"; account.rel = "noopener noreferrer";
-    details.append(account);
-    const label = node("label", "voice-field", cloud.configured ? "Ключ сохранён — можно оставить поле пустым" : "Ключ API ElevenLabs");
-    const key = document.createElement("input"); key.type = "password"; key.autocomplete = "off";
-    key.setAttribute("autocapitalize", "none"); key.spellcheck = false; key.maxLength = 512;
-    key.placeholder = cloud.configured ? "Сохранённый ключ" : "Вставь ключ здесь";
-    label.append(key); details.append(label);
-    const selection = node("label", "voice-field", "Женский голос");
-    const voices = document.createElement("select"); voices.setAttribute("aria-label", "Выбери женский голос");
-    selection.append(voices); selection.hidden = true;
-    const enable = button("Включить и послушать", async () => {
-      enable.disabled = true; load.disabled = true;
-      try {
-        const heard = await preview(async (signal) => {
-          const result = await api("/api/voice-settings/configure", { method: "POST", signal, timeout: 40000,
-            body: { api_key: key.value.trim(), voice_id: voices.value } });
-          key.value = "";
-          const sample = result.preview_wav_base64;
-          if (typeof sample !== "string" || sample.length > 700000) throw new Error("Preview unavailable");
-          const decoded = atob(sample), bytes = new Uint8Array(decoded.length);
-          for (let i = 0; i < decoded.length; i += 1) bytes[i] = decoded.charCodeAt(i);
-          return bytes.buffer;
-        });
-        await refreshStatus();
-        if (heard) showNotice("Женский голос сохранён. Он будет звучать в следующих ответах.");
-      } catch (error) {
-        showNotice(safeMessage(error, "Проверь состояние голоса: не удалось завершить подключение или прослушать пробу."), true);
-        await refreshStatus();
-      } finally { key.value = ""; enable.disabled = false; load.disabled = false; }
-    }, "primary-button wide-button");
-    enable.hidden = true;
-    const load = button("Показать женские голоса", async () => {
-      load.disabled = true; stop();
-      try {
-        const result = await api("/api/voice-settings/voices", { method: "POST", body: { api_key: key.value.trim() } });
+    function setup(provider) {
+      const yandex = provider === "yandex_speechkit", saved = (yandex ? settings.yandex : settings.cloud) || {};
+      const name = yandex ? "Яндекс SpeechKit" : "ElevenLabs";
+      const details = node("details", "setup-details");
+      // Yandex is the primary setup. The regional alternative stays optional.
+      details.open = yandex && settings.provider !== "yandex_speechkit";
+      details.append(node("summary", "", yandex
+        ? (settings.provider === provider ? "Выбрать другой голос Яндекса" : "Подключить голос Яндекса")
+        : "Дополнительные настройки · ElevenLabs"));
+      if (!yandex) details.append(node("p", "setup-hint", "Доступность ElevenLabs зависит от региона. Если сервис недоступен в твоём регионе, используй Яндекс SpeechKit."));
+      details.append(node("p", "", yandex
+        ? "Подключи свой Яндекс Cloud / AI Studio. Текст ответов будет передаваться SpeechKit для озвучивания; используется баланс твоего аккаунта."
+        : "Нужен ключ твоего аккаунта ElevenLabs. Текст ответов будет передаваться сервису для озвучивания; используется лимит этого аккаунта."));
+      details.append(node("p", "setup-hint", yandex
+        ? "Нужен секретный API-ключ сервисного аккаунта с доступом к синтезу SpeechKit, а не ID ключа. Короткая проба проверит доступ перед сохранением."
+        : "В кабинете ElevenLabs открой Developers → API Keys → Create Key. Нужны озвучивание текста и чтение списка голосов."));
+      const account = node("a", "text-button", yandex ? "Открыть Яндекс Cloud" : "Открыть ElevenLabs");
+      account.href = yandex ? "https://console.yandex.cloud/" : "https://elevenlabs.io/app";
+      account.target = "_blank"; account.rel = "noopener noreferrer";
+      details.append(account);
+      const label = node("label", "voice-field", saved.configured ? "Ключ сохранён — можно оставить поле пустым" : `Ключ API ${name}`);
+      const key = document.createElement("input"); key.type = "password"; key.autocomplete = "off";
+      key.setAttribute("autocapitalize", "none"); key.spellcheck = false; key.maxLength = 512;
+      key.placeholder = saved.configured ? "Сохранённый ключ" : "Вставь ключ здесь";
+      label.append(key); details.append(label);
+      const selection = node("label", "voice-field", "Женский голос");
+      const voices = document.createElement("select"); voices.setAttribute("aria-label", `Выбери женский голос ${name}`);
+      selection.append(voices);
+      const catalogueHint = node("p", "setup-hint", yandex
+        ? "Софья и Вера — женские голоса Яндекса. Список статический: он не проверяет ключ и не расходует баланс."
+        : "Список показывает женские голоса, доступные с этим ключом.");
+      const enable = button("Включить и послушать", async () => {
+        enable.disabled = true; load.disabled = true;
+        try {
+          const heard = await preview(async (signal) => {
+            const result = await api("/api/voice-settings/configure", { method: "POST", signal, timeout: 40000,
+              body: { provider, api_key: key.value.trim(), voice_id: voices.value } });
+            key.value = "";
+            const sample = result.preview_wav_base64;
+            if (typeof sample !== "string" || sample.length > 700000) throw new Error("Preview unavailable");
+            const decoded = atob(sample), bytes = new Uint8Array(decoded.length);
+            for (let i = 0; i < decoded.length; i += 1) bytes[i] = decoded.charCodeAt(i);
+            return bytes.buffer;
+          });
+          await refreshStatus();
+          if (heard) showNotice("Женский голос сохранён. Он будет звучать в следующих ответах.");
+        } catch (error) {
+          showNotice(safeMessage(error, "Проверь состояние голоса: не удалось завершить подключение или прослушать пробу."), true);
+          await refreshStatus();
+        } finally { key.value = ""; enable.disabled = false; load.disabled = false; }
+      }, "primary-button wide-button");
+      function fill(candidates) {
         voices.replaceChildren();
-        for (const voice of Array.isArray(result.voices) ? result.voices : []) {
+        for (const voice of Array.isArray(candidates) ? candidates : []) {
           if (voice.gender !== "female" || !/^[A-Za-z0-9_-]{1,128}$/.test(voice.id || "")) continue;
+          if (yandex && !["sofia", "vera"].includes(voice.id)) continue;
           const option = node("option", "", String(voice.name || "Женский голос").slice(0, 80));
           option.value = voice.id; voices.append(option);
         }
         selection.hidden = voices.options.length === 0; enable.hidden = selection.hidden;
-        if (selection.hidden) showNotice("В аккаунте не найден женский голос. Добавь его в ElevenLabs и обнови список.");
-        else if (cloud.voice_id) voices.value = cloud.voice_id;
+        if (saved.voice_id) voices.value = saved.voice_id;
         if (voices.selectedIndex < 0 && voices.options.length) voices.selectedIndex = 0;
-      } catch (error) { showNotice(safeMessage(error, "Не удалось получить голоса. Проверь ключ и соединение."), true); }
-      finally { load.disabled = false; }
-    }, "secondary-button wide-button");
-    details.append(load, selection, enable); card.append(details); list.append(card);
+      }
+      const load = button(yandex ? "Обновить список голосов Яндекса" : "Показать женские голоса", async () => {
+        load.disabled = true; stop();
+        try {
+          const result = await api("/api/voice-settings/voices", { method: "POST",
+            body: { provider, api_key: yandex ? "" : key.value.trim() } });
+          fill(result.voices);
+          if (selection.hidden) showNotice(yandex ? "Не удалось получить список голосов Яндекса. Попробуй обновить страницу."
+            : "В аккаунте не найден женский голос. Добавь его в ElevenLabs и обнови список.");
+        } catch (error) { showNotice(safeMessage(error, "Не удалось получить голоса. Проверь соединение."), true); }
+        finally { load.disabled = false; }
+      }, "secondary-button wide-button");
+      fill(yandex ? [{ id: "sofia", name: "Софья", gender: "female" }, { id: "vera", name: "Вера", gender: "female" }] : []);
+      details.append(catalogueHint, selection, load, enable); card.append(details);
+    }
+    setup("yandex_speechkit");
+    setup("elevenlabs");
+    list.append(card);
   }
   window.JumaVoiceSettings = { render, stop };
 })();

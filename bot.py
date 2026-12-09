@@ -68,6 +68,7 @@ class Bot:
         self.bot_id = 0
         self.web = None
         self.business = BusinessChats(store, owner, self.api)
+        self.telegram_account = None
         self.installed_at = self.store.get_state("installed_at")
         if self.installed_at is None:
             self.installed_at = int(time.time())
@@ -101,7 +102,23 @@ class Bot:
 
     def voice_replies_enabled(self):
         status = self.integration.get("speech", {}).get("status", "ready")
-        return bool(self.speech and self.store.get_state("voice_replies", True) and status == "ready")
+        available = self.speech.can_speak() if callable(getattr(self.speech, "can_speak", None)) else status == "ready"
+        return bool(self.speech and self.store.get_state("voice_replies", True) and available)
+
+    async def initialize_account(self):
+        account = self.telegram_account
+        if account is None:
+            return {"status": "not_configured"}
+        try:
+            result = await account.connect()
+            if result.get("connected"):
+                self.store.set_state("telegram_transport", "account")
+                result = await account.refresh_directory()
+            return result
+        except ConnectorError:
+            # The adapter exposes safe metadata and never requests a login code
+            # during startup. A failed connection must not select another sender.
+            return account.status()
 
     async def send_voice_reply(self, text):
         """Send one synthesized reply only to the owner; never retry audio sends.
@@ -166,9 +183,11 @@ class Bot:
         checks = [self.voice.warmup(), self.calendar.probe(), self.engine.probe()]
         if self.speech is not None:
             checks.append(self.speech.warmup())
+        checks.append(self.initialize_account())
         results = await asyncio.gather(*checks, return_exceptions=True)
         voice_result, calendar_result, ai_result = results[:3]
-        speech_result = results[3] if len(results) > 3 else {"status": "not_configured"}
+        speech_result = results[3] if self.speech is not None else {"status": "not_configured"}
+        account_result = results[-1]
         self.integration = {
             "voice": voice_result if isinstance(voice_result, dict) else {"status": "unavailable"},
             "calendar": calendar_result if isinstance(calendar_result, dict) else {"status": "unavailable"},
@@ -176,6 +195,7 @@ class Bot:
             "speech": speech_result if isinstance(speech_result, dict) else {"status": "unavailable"},
             "max": {"status": "configured" if os.getenv("MAX_BOT_TOKEN") else "not_configured"},
             "telegram_business": {"status": "ready" if business_enabled else "requires_botfather"},
+            "telegram_account": account_result if isinstance(account_result, dict) else {"status": "unavailable"},
         }
         # A public, synthetic read checks the real server tools without sending
         # any owner data or taking an external action. Check once per release.
@@ -468,7 +488,9 @@ class Bot:
     async def settings_menu(self):
         quiet = self.store.get_state("quiet", True)
         voice_replies = self.store.get_state("voice_replies", True)
-        await self.say("⚙️ Настройки\n\nТекстовые ответы: " + ("тихий режим — отметка 👍" if quiet else "короткое подтверждение") + "\nГолосовые ответы: " + ("включены" if voice_replies else "выключены") + "\nГолос: Ирина, женский\nВремя: Москва\nАвтоматические сводки: выключены\n\nЗадачи и заметки сохраняются в помощнике.",
+        speech = self.speech.config_status() if callable(getattr(self.speech, "config_status", None)) else {}
+        voice_name = clean_text(speech.get("voice_name") or "Ирина", 100)
+        await self.say("⚙️ Настройки\n\nТекстовые ответы: " + ("тихий режим — отметка 👍" if quiet else "короткое подтверждение") + "\nГолосовые ответы: " + ("включены" if voice_replies else "выключены") + "\nГолос: " + voice_name + ", женский\nВремя: Москва\nАвтоматические сводки: выключены\n\nЗадачи и заметки сохраняются в помощнике.",
           {"inline_keyboard": [[{"text": "Включить короткие ответы" if quiet else "Включить тихий режим", "callback_data": "quiet"}],
           [{"text": "Голосовые ответы: включены 🎙" if voice_replies else "Голосовые ответы: выключены", "callback_data": "voice_replies"}],
           [{"text": "Подключения", "callback_data": "connections"}, {"text": "Чаты", "callback_data": "chats"}],
@@ -476,6 +498,16 @@ class Bot:
         return "Просмотр настроек"
 
     async def chats_menu(self):
+        if self.telegram_account is not None:
+            account = self.telegram_account.status()
+            text = ("Твой Telegram подключён. В каталоге " + str(account.get("directory_count", 0)) + " диалогов.\n\n"
+                    "Скажи, кому написать и что передать. Отправлю от твоего имени. Если имена совпадут, уточню адресата."
+                    if account.get("connected") else
+                    "Чтобы писать людям и в группы от твоего имени, нужен один вход в личный аккаунт. "
+                    "Открой «Подключения → Мой аккаунт Telegram». Выбирать каждый чат отдельно не нужно.")
+            markup = {"inline_keyboard": [[{"text": "Подключения", "web_app": {"url": self.web.public_url}}]]} if self.web else None
+            await self.say(text, markup)
+            return "Просмотр подключения Telegram"
         await self.business.refresh_known_connection()
         targets = self.store.list_targets()
         rows = [f"• {clean_text(t['alias'], 80)} ({t['platform']})" for t in targets]
@@ -532,14 +564,21 @@ class Bot:
                 self.engine.set_capabilities(self.integration)
             voice = self.integration.get("voice", {}).get("status", "unavailable")
             ai = self.integration.get("ai", {}).get("status", "unavailable")
-            speech = self.integration.get("speech", {}).get("status", "unavailable")
+            speech_settings = self.speech.config_status() if callable(getattr(self.speech, "config_status", None)) else self.integration.get("speech", {})
+            speech = speech_settings.get("status", "unavailable")
             targets = self.store.list_targets()
-            await self.say("Подключения\n\nTelegram-бот: работает\nРазрешённых чатов: " + str(len(targets)) +
-                "\nЛичный Telegram: " + ("выбранные диалоги подключены" if self.business.status()["status"] == "connected" else "не подключён") +
-                "\nГолос: " + ("на сервере" if voice in ("ready", "available", "connected") else "требует проверки") +
+            account = self.telegram_account.status() if self.telegram_account is not None else {}
+            if self.store.get_state("telegram_transport") == "account":
+                telegram = ("подключён, " + str(account.get("directory_count", 0)) + " диалогов"
+                            if account.get("connected") else "нужно восстановить вход")
+            else:
+                telegram = "нужен вход в аккаунт; дополнительный доступ через бота " + ("есть" if self.business.status()["status"] == "connected" else "не подключён")
+            await self.say("Подключения\n\nTelegram-бот: работает" +
+                "\nЛичный Telegram: " + telegram +
+                "\nРаспознавание речи: " + ("готово" if voice in ("ready", "available", "connected") else "требует проверки") +
                 "\nGoogle Calendar: " + ("подключён" if cal.get("status") in ("connected", "ready") else "нужно обновить доступ Google") +
                 "\nИИ: " + ("подключён" if ai == "ready" else "требует проверки") +
-                "\nГолосовые ответы: " + ("готовы" if speech == "ready" else "требуют проверки") +
+                "\nГолосовые ответы: " + ("готовы" if speech == "ready" else "настроены, доступ проверится при первом ответе" if speech == "configured" else "требуют проверки") +
                 "\nЭкран разговора: " + ("доступен по /web" if self.web else "не настроен") +
                 "\nMAX: " + ("токен настроен" if os.getenv("MAX_BOT_TOKEN") else "ещё не подключён"))
             return "Проверка подключений"
@@ -565,7 +604,9 @@ class Bot:
 async def main():
     from personal.speech import SpeechSynthesizer
     from personal.cloud_speech import CloudSpeech
+    from personal.yandex_speech import YandexSpeech
     from personal.speech_router import SpeechRouter
+    from personal.telegram_account import TelegramAccount
     from personal.web import WebAssistant
     from personal.google_oauth import GoogleOAuth
 
@@ -583,11 +624,14 @@ async def main():
         messenger = Messenger(client, token, os.getenv("MAX_BOT_TOKEN", ""))
         voice = VoiceTranscriber(client, os.getenv("STT_MODEL_PATH", "/opt/voice-model"), os.getenv("OPENAI_API_KEY", ""))
         local_speech = SpeechSynthesizer(model_path=os.getenv("TTS_MODEL_PATH", "/opt/tts/ru_RU-irina-medium.onnx"))
-        speech = SpeechRouter(local_speech, CloudSpeech(client, store))
+        speech = SpeechRouter(local_speech, CloudSpeech(client, store), YandexSpeech(client, store), store=store)
+        account = TelegramAccount(data_path / "telegram_account.json", owner)
         engine = Engine(client, store, calendar, messenger, os.getenv("ANTHROPIC_KEY", ""), os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5"))
         bot = Bot(client, store, owner, token, engine, voice, calendar, speech=speech)
+        bot.telegram_account = account
         engine.business = bot.business
-        engine.messenger = RoutedMessenger(messenger, bot.business)
+        engine.telegram_account = account
+        engine.messenger = RoutedMessenger(messenger, bot.business, account)
         public_url = os.getenv("ASSISTANT_PUBLIC_URL", "https://" + os.getenv("RAILWAY_PUBLIC_DOMAIN", "web-production-3f358.up.railway.app")).rstrip("/")
         bot.google_oauth = GoogleOAuth(bot, public_url)
         web = WebAssistant(bot, public_url, ready=lambda: HEALTH["ready"])
@@ -604,6 +648,7 @@ async def main():
         except (asyncio.TimeoutError, asyncio.CancelledError): worker.cancel()
         await asyncio.gather(polling, worker, return_exceptions=True)
         await web.stop()
+        await account.close()
     store.close()
 
 
