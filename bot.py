@@ -118,6 +118,10 @@ class Bot:
         # Log availability only; connector dictionaries may contain account IDs.
         LOG.info("integration_check %s", json.dumps({"bot_username": self.username,
             **{name: {"status": state.get("status", "unavailable")} for name, state in self.integration.items()}}, ensure_ascii=False))
+        if self.integration["calendar"].get("error"):
+            # Connector errors are static user-facing strings, never raw provider
+            # bodies or credentials; they make reconnect failures diagnosable.
+            LOG.warning("calendar_connection %s", self.integration["calendar"]["error"])
         commands = [{"command": "start", "description": "Главное меню"},
                     {"command": "calendar", "description": "Ближайшие события"},
                     {"command": "tasks", "description": "Личные задачи"},
