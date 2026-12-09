@@ -1,0 +1,441 @@
+import asyncio
+import hashlib
+import hmac
+import io
+import json
+import tempfile
+import time
+import types
+import unittest
+import uuid
+import wave
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+from aiohttp.test_utils import TestClient, TestServer
+
+from personal.engine import Outcome
+from personal.store import Store
+from personal.web import COOKIE_NAME, MAX_AUDIO_BYTES, WebAssistant
+
+
+OWNER = 123456
+ORIGIN = "https://assistant.example"
+BOT_TOKEN = "123:synthetic-bot-token"
+
+
+def wav_bytes():
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(16000)
+        writer.writeframes(b"\0\0" * 1600)
+    return buffer.getvalue()
+
+
+def telegram_data(owner=OWNER, date=None, **extra):
+    fields = {"auth_date": str(int(time.time()) if date is None else date),
+              "query_id": str(uuid.uuid4()), "user": json.dumps({"id": owner, "first_name": "Владелец"}), **extra}
+    check = "\n".join(f"{key}={value}" for key, value in sorted(fields.items()))
+    secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+    fields["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    return urlencode(fields)
+
+
+class WebTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name)
+        for name, content in (("index.html", "<!doctype html><title>Помощник</title>"),
+                              ("app.js", "'use strict';"), ("app.css", "body{color:black}")):
+            (self.path / name).write_text(content)
+        self.store = Store(self.path / "personal.sqlite3")
+        self.engine = types.SimpleNamespace(
+            run=AsyncMock(return_value=Outcome("done", "Записал.", 1)),
+            confirm_delete=AsyncMock(return_value=Outcome("done", "Удалено.", 1)),
+        )
+        self.bot = types.SimpleNamespace(
+            owner=OWNER, token=BOT_TOKEN, store=self.store, engine=self.engine,
+            voice=types.SimpleNamespace(transcribe=AsyncMock(return_value="Запиши задачу купить хлеб")),
+            speech=types.SimpleNamespace(synthesize_wav=AsyncMock(return_value=wav_bytes())),
+            api=AsyncMock(),
+            integration={"voice": {"status": "ready"}, "speech": {"status": "ready"},
+                         "ai": {"status": "ready"}, "calendar": {"status": "unavailable", "calendar_id": "private-account-id"},
+                         "max": {"status": "not_configured"}},
+        )
+        self.gateway = WebAssistant(self.bot, ORIGIN, ready=lambda: True, static_dir=self.path, shutdown_grace=0.01)
+        self.client = TestClient(TestServer(self.gateway.app))
+        await self.client.start_server()
+        self.auth = {}
+
+    async def asyncTearDown(self):
+        await self.gateway.stop()
+        await self.client.close()
+        self.store.close()
+        self.tmp.cleanup()
+
+    async def login(self):
+        link = self.gateway.mint_login_url()
+        token = parse_qs(urlsplit(link).fragment)["login"][0]
+        response = await self.client.post("/api/login", json={"token": token}, headers={"Origin": ORIGIN})
+        self.assertEqual(response.status, 200)
+        data = await response.json()
+        cookie = response.cookies[COOKIE_NAME]
+        self.auth = {"Origin": ORIGIN, "Cookie": f"{COOKIE_NAME}={cookie.value}", "X-CSRF-Token": data["csrf_token"]}
+        return link, token, response
+
+    async def post_turn(self, text="Запиши задачу купить хлеб", turn_id=None, conversation=None):
+        return await self.client.post("/api/turn", json={"turn_id": turn_id or str(uuid.uuid4()),
+                                      "conversation": conversation or str(uuid.uuid4()), "text": text}, headers=self.auth)
+
+    async def wait_result(self, turn_id):
+        async def poll():
+            for _ in range(100):
+                response = await self.client.get(f"/api/turn/{turn_id}", headers=self.auth)
+                data = await response.json()
+                if data.get("status") != "running":
+                    return data
+                await asyncio.sleep(0.005)
+            self.fail("Turn did not finish")
+        return await asyncio.wait_for(poll(), 2)
+
+    async def test_public_shell_health_and_private_data_denied(self):
+        self.store.add_note("Секрет", "Личное содержание", "note-key")
+        for path in ("/", "/app.js", "/app.css", "/healthz"):
+            response = await self.client.get(path)
+            self.assertEqual(response.status, 200)
+        for path in ("/api/status", "/api/turn/" + str(uuid.uuid4())):
+            response = await self.client.get(path)
+            self.assertEqual(response.status, 401)
+            self.assertNotIn("Личное", await response.text())
+        for path in ("/api/turn", "/api/voice", "/api/speech", "/api/confirm", "/api/browser-link", "/api/google/start"):
+            response = await self.client.post(path, json={}, headers={"Origin": ORIGIN})
+            self.assertEqual(response.status, 401)
+        self.engine.run.assert_not_awaited()
+        self.bot.api.assert_not_awaited()
+
+    async def test_login_is_one_time_hashed_fragment_and_secure_cookie(self):
+        link, token, response = await self.login()
+        self.assertEqual(urlsplit(link).query, "")
+        self.assertEqual(urlsplit(link).netloc, "assistant.example")
+        self.assertNotIn(token, repr(self.gateway._login_tokens))
+        cookie = response.cookies[COOKIE_NAME]
+        self.assertTrue(cookie["secure"])
+        self.assertTrue(cookie["httponly"])
+        self.assertEqual(cookie["samesite"], "Strict")
+        self.assertEqual(cookie["max-age"], "43200")
+        self.assertEqual(cookie["path"], "/")
+        self.assertNotIn(cookie.value, repr(self.gateway._sessions))
+        again = await self.client.post("/api/login", json={"token": token}, headers={"Origin": ORIGIN})
+        self.assertEqual(again.status, 401)
+        status = await self.client.get("/api/status", headers=self.auth)
+        self.assertEqual(status.status, 200)
+        self.assertEqual((await status.json())["csrf_token"], self.auth["X-CSRF-Token"])
+
+    async def test_login_expiration_and_session_expiration(self):
+        with patch("personal.web.time.time", return_value=1000):
+            link = self.gateway.mint_login_url()
+        token = parse_qs(urlsplit(link).fragment)["login"][0]
+        with patch("personal.web.time.time", return_value=1301):
+            response = await self.client.post("/api/login", json={"token": token}, headers={"Origin": ORIGIN})
+        self.assertEqual(response.status, 401)
+        await self.login()
+        for session in self.gateway._sessions.values():
+            session["expires"] = 0
+        response = await self.client.get("/api/status", headers=self.auth)
+        self.assertEqual(response.status, 401)
+
+    async def test_origin_and_csrf_are_required_before_mutations(self):
+        token = parse_qs(urlsplit(self.gateway.mint_login_url()).fragment)["login"][0]
+        for origin in (None, "null", ORIGIN + ".evil", "http://assistant.example"):
+            headers = {} if origin is None else {"Origin": origin}
+            response = await self.client.post("/api/login", json={"token": token}, headers=headers)
+            self.assertEqual(response.status, 403)
+        await self.login()
+        for headers in ({**self.auth, "Origin": "https://elsewhere.example"},
+                        {key: value for key, value in self.auth.items() if key != "X-CSRF-Token"},
+                        {**self.auth, "X-CSRF-Token": "wrong"}):
+            response = await self.client.post("/api/browser-link", json={}, headers=headers)
+            self.assertEqual(response.status, 403)
+        self.engine.run.assert_not_awaited()
+
+    async def test_signed_telegram_owner_only_forgery_age_and_replay(self):
+        signed = telegram_data()
+        forged = signed.replace(str(OWNER), "999999")
+        for init_data, expected in ((forged, 401), (telegram_data(owner=999999), 403),
+                                    (telegram_data(date=int(time.time()) - 301), 401),
+                                    (telegram_data(date=int(time.time()) + 60), 401),
+                                    (signed + "&user=forged", 401)):
+            response = await self.client.post("/api/telegram", json={"init_data": init_data}, headers={"Origin": ORIGIN})
+            self.assertEqual(response.status, expected)
+        valid = await self.client.post("/api/telegram", json={"init_data": signed}, headers={"Origin": ORIGIN})
+        self.assertEqual(valid.status, 200)
+        repeated = await self.client.post("/api/telegram", json={"init_data": signed}, headers={"Origin": ORIGIN})
+        self.assertEqual(repeated.status, 401)
+        signed_with_signature = telegram_data(signature="synthetic-signature-field")
+        response = await self.client.post("/api/telegram", json={"init_data": signed_with_signature}, headers={"Origin": ORIGIN})
+        self.assertEqual(response.status, 200)
+
+    async def test_status_is_honest_and_does_not_expose_provider_secrets(self):
+        await self.login()
+        self.store.add_task("Хлеб", None, "task1")
+        self.store.add_note("Идея", "Текст заметки", "note1")
+        self.store.bind_target("Рабочий чат", "telegram", -1000001)
+        response = await self.client.get("/api/status", headers=self.auth)
+        data = await response.json()
+        self.assertEqual(data["connections"]["telegram"]["status"], "bot_only")
+        self.assertEqual(data["connections"]["telegram"]["connected_chats"], 1)
+        self.assertFalse(data["capabilities"]["personal_telegram"])
+        self.assertFalse(data["capabilities"]["personal_max"])
+        self.assertEqual(data["tasks"][0]["title"], "Хлеб")
+        self.assertEqual(data["notes"][0]["body"], "Текст заметки")
+        self.assertNotIn("private-account-id", json.dumps(data))
+        self.assertNotIn(BOT_TOKEN, json.dumps(data))
+        self.assertNotIn("-1000001", json.dumps(data))
+        self.store.bind_target("Личный чат", "telegram", "business:connection:123")
+        self.bot.business = types.SimpleNamespace(
+            status=lambda: {"status": "connected", "can_reply": True, "chat_count": 1},
+            list_chats=lambda: [{"alias": "Личный чат", "kind": "personal", "platform": "telegram"}],
+        )
+        self.bot.engine.web = types.SimpleNamespace(status="ready")
+        data = await (await self.client.get("/api/status", headers=self.auth)).json()
+        self.assertTrue(data["capabilities"]["personal_telegram"])
+        self.assertFalse(data["capabilities"]["full_telegram_history"])
+        self.assertEqual(data["connections"]["telegram"]["personal_chats"], 1)
+        self.assertEqual(data["connections"]["telegram"]["connected_chats"], 2)
+        self.assertEqual([chat["alias"] for chat in data["chats"]].count("Личный чат"), 1)
+        self.assertEqual(data["connections"]["web"]["status"], "ready")
+        self.assertTrue(data["capabilities"]["web_search"])
+        self.assertEqual(data["timezone"], "Europe/Moscow")
+
+    async def test_duplicate_turn_reuses_receipt_and_changed_payload_is_rejected(self):
+        await self.login()
+        turn_id, conversation = str(uuid.uuid4()), str(uuid.uuid4())
+        response = await self.post_turn(turn_id=turn_id, conversation=conversation)
+        self.assertEqual(response.status, 202)
+        result = await self.wait_result(turn_id)
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["outcome"]["text"], "Записал.")
+        duplicate = await self.post_turn(turn_id=turn_id, conversation=conversation)
+        self.assertEqual(duplicate.status, 200)
+        changed = await self.post_turn("Запиши другую задачу", turn_id, conversation)
+        self.assertEqual(changed.status, 409)
+        cross_conversation = await self.post_turn(turn_id=turn_id, conversation=str(uuid.uuid4()))
+        self.assertEqual(cross_conversation.status, 409)
+        self.engine.run.assert_awaited_once_with(f"web:{conversation}:{turn_id}", "Запиши задачу купить хлеб",
+                                                conversation=f"web:{conversation}")
+        self.bot.api.assert_not_awaited()
+
+    async def test_pending_turn_persisted_before_execution_and_no_second_job(self):
+        await self.login()
+        started, release = asyncio.Event(), asyncio.Event()
+        turn_id, conversation = str(uuid.uuid4()), str(uuid.uuid4())
+        async def run(*args, **kwargs):
+            self.assertEqual(self.store.get_state(f"web:job:{turn_id}")["status"], "running")
+            started.set()
+            await release.wait()
+            return Outcome("done", "Готово.", 1)
+        self.engine.run.side_effect = run
+        try:
+            response = await self.post_turn(turn_id=turn_id, conversation=conversation)
+            self.assertEqual(response.status, 202)
+            await asyncio.wait_for(started.wait(), 1)
+            duplicate = await self.post_turn(turn_id=turn_id, conversation=conversation)
+            self.assertEqual(duplicate.status, 202)
+            other = await self.post_turn()
+            self.assertEqual(other.status, 409)
+            self.assertEqual((await other.json())["error"], "busy")
+            status = await (await self.client.get("/api/status", headers=self.auth)).json()
+            self.assertEqual(status["pending_turn"]["id"], turn_id)
+            self.assertEqual(self.engine.run.await_count, 1)
+        finally:
+            release.set()
+            await self.wait_result(turn_id)
+
+    async def test_interrupted_receipt_becomes_unknown_and_never_reexecutes(self):
+        turn_id, conversation = str(uuid.uuid4()), str(uuid.uuid4())
+        text = "Запиши задачу купить хлеб"
+        receipt = {"conversation": conversation, "kind": "text", "payload_hash": hashlib.sha256(text.encode()).hexdigest()}
+        self.store.start_action(f"web:receipt:{turn_id}", "web_turn", receipt)
+        self.store.set_state("web:jobs", [turn_id])
+        self.store.set_state(f"web:job:{turn_id}", {
+            "id": turn_id, "turn_id": turn_id, "conversation": conversation, "status": "running",
+            "phase": "processing", "transcript": text, "outcome": None, "created_at": 1,
+            "updated_at": 1, "receipt": receipt,
+        })
+        recovered = WebAssistant(self.bot, ORIGIN, ready=lambda: True)
+        self.assertEqual(self.store.get_state(f"web:job:{turn_id}")["status"], "unknown")
+        await self.login()
+        response = await self.post_turn(text, turn_id, conversation)
+        self.assertEqual(response.status, 200)
+        self.assertEqual((await response.json())["status"], "unknown")
+        self.engine.run.assert_not_awaited()
+        await recovered.stop()
+
+    async def test_receipt_without_job_after_crash_is_not_replayed(self):
+        await self.login()
+        turn_id, conversation = str(uuid.uuid4()), str(uuid.uuid4())
+        text = "Запиши задачу купить хлеб"
+        self.store.start_action(f"web:receipt:{turn_id}", "web_turn", {
+            "conversation": conversation, "kind": "text", "payload_hash": hashlib.sha256(text.encode()).hexdigest()})
+        changed = await self.post_turn("Другой текст", turn_id, conversation)
+        self.assertEqual(changed.status, 409)
+        response = await self.post_turn(text, turn_id, conversation)
+        self.assertEqual((await response.json())["status"], "unknown")
+        self.engine.run.assert_not_awaited()
+
+    async def test_shutdown_marks_unknown_without_cancelling_running_action(self):
+        await self.login()
+        started, release = asyncio.Event(), asyncio.Event()
+        async def run(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return Outcome("done", "Сохранено.", 1)
+        self.engine.run.side_effect = run
+        response = await self.post_turn()
+        turn_id = (await response.json())["id"]
+        await asyncio.wait_for(started.wait(), 1)
+        task = self.gateway._tasks[turn_id]
+        await self.gateway.stop()
+        self.assertFalse(task.done())
+        self.assertFalse(task.cancelled())
+        self.assertEqual(self.store.get_state(f"web:job:{turn_id}")["status"], "unknown")
+        release.set()
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(self.store.get_state(f"web:job:{turn_id}")["status"], "succeeded")
+
+    async def test_voice_validates_wav_then_transcribes_whole_audio_once(self):
+        await self.login()
+        turn_id, conversation = str(uuid.uuid4()), str(uuid.uuid4())
+        headers = {**self.auth, "Content-Type": "audio/wav", "X-Turn-Id": turn_id, "X-Conversation-Id": conversation}
+        bad = await self.client.post("/api/voice", data=b"not-wave", headers=headers)
+        self.assertEqual(bad.status, 400)
+        self.bot.voice.transcribe.assert_not_awaited()
+        audio = wav_bytes()
+        accepted = await self.client.post("/api/voice", data=audio, headers=headers)
+        self.assertEqual(accepted.status, 202)
+        result = await self.wait_result(turn_id)
+        self.assertEqual(result["transcript"], "Запиши задачу купить хлеб")
+        self.bot.voice.transcribe.assert_awaited_once_with(audio, "voice.wav")
+        duplicate = await self.client.post("/api/voice", data=audio, headers=headers)
+        self.assertEqual(duplicate.status, 200)
+        self.assertEqual(self.bot.voice.transcribe.await_count, 1)
+        too_large = await self.client.post("/api/voice", data=io.BytesIO(b"x" * (MAX_AUDIO_BYTES + 1)), headers=headers)
+        self.assertEqual(too_large.status, 413)
+
+    async def test_shutdown_during_transcription_does_not_start_new_actions(self):
+        await self.login()
+        started, release = asyncio.Event(), asyncio.Event()
+        async def transcribe(*args):
+            started.set()
+            await release.wait()
+            return "Запиши задачу купить хлеб"
+        self.bot.voice.transcribe.side_effect = transcribe
+        turn_id, conversation = str(uuid.uuid4()), str(uuid.uuid4())
+        headers = {**self.auth, "Content-Type": "audio/wav", "X-Turn-Id": turn_id, "X-Conversation-Id": conversation}
+        response = await self.client.post("/api/voice", data=wav_bytes(), headers=headers)
+        self.assertEqual(response.status, 202)
+        await asyncio.wait_for(started.wait(), 1)
+        task = self.gateway._tasks[turn_id]
+        await self.gateway.stop()
+        release.set()
+        await asyncio.wait_for(task, 1)
+        self.engine.run.assert_not_awaited()
+        self.assertEqual(self.store.get_state(f"web:job:{turn_id}")["status"], "unknown")
+
+    async def test_confirmation_is_scoped_durable_and_not_automatically_repeated(self):
+        await self.login()
+        conversation = str(uuid.uuid4())
+        data = {"conversation": conversation, "token": "synthetic_confirmation"}
+        response = await self.client.post("/api/confirm", json=data, headers=self.auth)
+        self.assertEqual(response.status, 202)
+        turn_id = (await response.json())["id"]
+        await self.wait_result(turn_id)
+        duplicate = await self.client.post("/api/confirm", json=data, headers=self.auth)
+        self.assertEqual(duplicate.status, 200)
+        self.engine.confirm_delete.assert_awaited_once_with("synthetic_confirmation", conversation=f"web:{conversation}")
+        self.engine.run.assert_not_awaited()
+
+    async def test_speech_is_wav_bounded_and_never_reexecutes_or_sends(self):
+        await self.login()
+        response = await self.client.post("/api/speech", json={"text": "Готово."}, headers=self.auth)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.content_type, "audio/wav")
+        self.assertEqual(await response.read(), wav_bytes())
+        too_long = await self.client.post("/api/speech", json={"text": "Я" * 801}, headers=self.auth)
+        self.assertEqual(too_long.status, 400)
+        self.bot.speech.synthesize_wav.side_effect = RuntimeError("synthetic-secret-provider-token")
+        failure = await self.client.post("/api/speech", json={"text": "Готово."}, headers=self.auth)
+        self.assertEqual(failure.status, 503)
+        self.assertNotIn("synthetic-secret", await failure.text())
+        self.engine.run.assert_not_awaited()
+        self.bot.api.assert_not_awaited()
+
+    async def test_engine_failure_is_unknown_and_safe_to_poll(self):
+        await self.login()
+        self.engine.run.side_effect = RuntimeError("synthetic-secret-provider-token")
+        with self.assertLogs("personal.web", level="ERROR") as logs:
+            response = await self.post_turn()
+            turn_id = (await response.json())["id"]
+            result = await self.wait_result(turn_id)
+        self.assertEqual(result["status"], "unknown")
+        self.assertNotIn("synthetic-secret", json.dumps(result))
+        self.assertNotIn("synthetic-secret", "\n".join(logs.output))
+
+    async def test_request_schema_rejects_tools_and_cross_namespace_ids(self):
+        await self.login()
+        for data in ({"turn_id": "telegram:123", "conversation": str(uuid.uuid4()), "text": "Задача"},
+                     {"turn_id": str(uuid.uuid4()), "conversation": str(uuid.uuid4()), "text": "Задача", "tools": ["send_message"]}):
+            response = await self.client.post("/api/turn", json=data, headers=self.auth)
+            self.assertEqual(response.status, 400)
+        self.engine.run.assert_not_awaited()
+
+    async def test_browser_link_is_owner_authenticated_and_same_origin(self):
+        await self.login()
+        response = await self.client.post("/api/browser-link", json={}, headers=self.auth)
+        self.assertEqual(response.status, 200)
+        link = (await response.json())["url"]
+        self.assertEqual(urlsplit(link).netloc, "assistant.example")
+        self.assertEqual(urlsplit(link).query, "")
+        self.assertIn("login=", urlsplit(link).fragment)
+
+    async def test_google_setup_is_csrf_protected_and_callback_has_fixed_redirect(self):
+        await self.login()
+        self.bot.google_oauth = types.SimpleNamespace(
+            configure=Mock(return_value={"ok": True, "client_secret": "never-echo"}),
+            status=lambda: {"configured": True, "redirect_uri": "never-trust-external-redirect", "client_secret": "never-echo"},
+            start=lambda: "https://accounts.google.com/o/oauth2/v2/auth?state=synthetic-state",
+            complete=AsyncMock(return_value={"ok": True, "message": "never-echo"}),
+        )
+        no_csrf = {key: value for key, value in self.auth.items() if key != "X-CSRF-Token"}
+        denied = await self.client.post("/api/google/configure", json={"client_json": {}}, headers=no_csrf)
+        self.assertEqual(denied.status, 403)
+        self.bot.google_oauth.configure.assert_not_called()
+        configured = await self.client.post("/api/google/configure", json={"client_json": {"web": {}}}, headers=self.auth)
+        self.assertEqual(configured.status, 200)
+        self.assertNotIn("never-echo", await configured.text())
+        start = await self.client.post("/api/google/start", json={}, headers=self.auth)
+        self.assertEqual(start.status, 200)
+        callback = await self.client.get("/oauth/google/callback?state=good&code=secret-code", allow_redirects=False)
+        self.assertEqual(callback.status, 303)
+        self.assertEqual(callback.headers["Location"], ORIGIN + "/#google=connected")
+        self.bot.google_oauth.complete.assert_awaited_once_with("good", "secret-code", "")
+        self.assertNotIn("secret-code", await callback.text())
+        self.bot.google_oauth.complete.side_effect = ValueError("secret-code")
+        failed = await self.client.get("/oauth/google/callback?state=wrong&code=secret-code", allow_redirects=False)
+        self.assertEqual(failed.headers["Location"], ORIGIN + "/#google=error")
+
+
+class WebConfigurationTests(unittest.TestCase):
+    def test_external_http_paths_and_redirect_urls_rejected(self):
+        bot = types.SimpleNamespace(owner=OWNER, store=None)
+        for url in ("http://assistant.example", "https://assistant.example/elsewhere", "https://user:pass@assistant.example",
+                    "https://assistant.example?token=secret", "https://assistant.example/#elsewhere", "javascript:alert(1)"):
+            with self.assertRaises(ValueError):
+                WebAssistant(bot, url)
+
+
+if __name__ == "__main__":
+    unittest.main()

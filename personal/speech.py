@@ -164,7 +164,7 @@ class SpeechSynthesizer:
             return self._ready()
         return await self._run(self._warmup_sync)
 
-    def _synthesize_sync(self, text: str, deadline: float) -> bytes:
+    def _synthesize_wav_sync(self, text: str, deadline: float) -> bytes:
         self._load_sync()
         if time.monotonic() >= deadline:
             raise SpeechError("Не успел подготовить голосовой ответ.")
@@ -187,6 +187,12 @@ class SpeechSynthesizer:
             raise SpeechError("Не удалось озвучить ответ.") from None
         finally:
             buffer.close()
+        if time.monotonic() >= deadline:
+            raise SpeechError("Не успел подготовить голосовой ответ.")
+        return wav_bytes
+
+    def _synthesize_sync(self, text: str, deadline: float) -> bytes:
+        wav_bytes = self._synthesize_wav_sync(text, deadline)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise SpeechError("Не успел подготовить голосовой ответ.")
@@ -227,3 +233,13 @@ class SpeechSynthesizer:
         spoken = prepare_speech_text(text)
         deadline = time.monotonic() + SPEECH_TIMEOUT_SECONDS
         return await self._run(lambda: self._synthesize_sync(spoken, deadline))
+
+    async def synthesize_wav(self, text: str) -> bytes:
+        """Return validated mono PCM WAV for browser AudioContext playback.
+
+        This shares the same inference slot and deadline as Telegram speech. No
+        subprocess, temporary file, or browser-specific compressed codec is used.
+        """
+        spoken = prepare_speech_text(text)
+        deadline = time.monotonic() + SPEECH_TIMEOUT_SECONDS
+        return await self._run(lambda: self._synthesize_wav_sync(spoken, deadline))

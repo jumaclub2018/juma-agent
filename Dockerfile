@@ -20,6 +20,7 @@ assert actual == '9ed9941bac7373f2ec1be36627e0e71a349a59ca5522d4363fd50701db0519
 PY
 COPY personal ./personal
 COPY bot.py ./bot.py
+COPY web ./web
 RUN python -m compileall -q /app && mkdir -p /data
 RUN python - <<'PY'
 import asyncio
@@ -32,6 +33,8 @@ async def check():
     await speech.warmup()
     audio = await speech.synthesize('Голосовой помощник готов.')
     assert audio.startswith(b'OggS') and len(audio) > 100, 'TTS smoke check failed'
+    wav = await speech.synthesize_wav('Помощник слушает.')
+    assert wav[:4] == b'RIFF' and wav[8:12] == b'WAVE', 'Browser WAV synthesis failed'
     async with httpx.AsyncClient() as client:
         voice = VoiceTranscriber(client)
         await voice.warmup()

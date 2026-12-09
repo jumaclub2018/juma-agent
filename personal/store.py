@@ -67,7 +67,8 @@ class Store:
             );
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL,
-                content_json TEXT NOT NULL, created_at TEXT NOT NULL
+                content_json TEXT NOT NULL, created_at TEXT NOT NULL,
+                conversation TEXT NOT NULL DEFAULT 'telegram'
             );
             CREATE TABLE IF NOT EXISTS notes (
                 id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
@@ -85,6 +86,14 @@ class Store:
                 PRIMARY KEY (alias_key, platform)
             );
         """)
+        # Existing installations predate the web transport. Keep every old
+        # message in Telegram's history; do not copy it into a browser session.
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in self._db.execute("PRAGMA table_info(messages)")}
+            if "conversation" not in columns:
+                self._db.execute("ALTER TABLE messages ADD COLUMN conversation TEXT NOT NULL DEFAULT 'telegram'")
+            self._db.execute("CREATE INDEX IF NOT EXISTS messages_conversation_id ON messages(conversation,id)")
         self._db.commit()
 
     def get_state(self, key: str, default: Any = None) -> Any:
@@ -183,17 +192,21 @@ class Store:
             if cur.rowcount != 1:
                 raise KeyError("Action must be started before it can finish")
 
-    def save_message(self, role: str, content: Any) -> None:
+    def save_message(self, role: str, content: Any, *, conversation: str = "telegram") -> None:
+        if not isinstance(conversation, str) or not conversation or len(conversation) > 100:
+            raise ValueError("Invalid conversation")
         encoded = _json(content)
         with self._lock, self._db:
             self._db.execute(
-                "INSERT INTO messages(role,content_json,created_at) VALUES(?,?,?)", (role, encoded, _now())
+                "INSERT INTO messages(role,content_json,created_at,conversation) VALUES(?,?,?,?)",
+                (role, encoded, _now(), conversation),
             )
 
-    def history(self, limit: int = 12) -> list[dict]:
+    def history(self, limit: int = 12, *, conversation: str = "telegram") -> list[dict]:
         with self._lock:
             rows = self._db.execute(
-                "SELECT role,content_json FROM messages ORDER BY id DESC LIMIT ?", (_limit(limit),)
+                "SELECT role,content_json FROM messages WHERE conversation=? ORDER BY id DESC LIMIT ?",
+                (conversation, _limit(limit)),
             ).fetchall()
         return [{"role": r["role"], "content": json.loads(r["content_json"])} for r in reversed(rows)]
 
@@ -284,6 +297,15 @@ class Store:
                 "SELECT alias,platform,chat_id,created_at,updated_at FROM targets ORDER BY platform,alias_key"
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def remove_target(self, alias: str, platform: str = "telegram") -> bool:
+        """Revoke a registered destination without affecting another platform."""
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "DELETE FROM targets WHERE alias_key=? AND platform=?",
+                (str(alias).strip().casefold(), str(platform).strip().casefold()),
+            )
+            return cur.rowcount == 1
 
     def recent_commands(self, limit: int = 8) -> list[dict]:
         with self._lock:

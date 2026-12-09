@@ -1,4 +1,5 @@
 import asyncio
+import io
 import math
 import struct
 import subprocess
@@ -6,6 +7,7 @@ import tempfile
 import threading
 import types
 import unittest
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
@@ -137,6 +139,52 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.startswith(b"OggS"))
         self.assertIn(b"OpusHead", result[:256])
         self.assertGreater(len(result), 100)
+
+    async def test_browser_wav_is_pcm_and_does_not_invoke_ffmpeg(self):
+        spoken = []
+        speech = SpeechSynthesizer(str(self.path))
+        speech._voice = self.fake_voice(spoken)
+        with patch("personal.speech.subprocess.run", side_effect=AssertionError("WAV must not invoke ffmpeg")):
+            result = await speech.synthesize_wav("**Встреча записана.**")
+        self.assertTrue(result.startswith(b"RIFF"))
+        with wave.open(io.BytesIO(result), "rb") as audio:
+            self.assertEqual(audio.getnchannels(), 1)
+            self.assertEqual(audio.getsampwidth(), 2)
+            self.assertEqual(audio.getframerate(), 22050)
+            self.assertEqual(audio.getnframes(), 2205)
+        self.assertEqual(spoken, ["Встреча записана."])
+
+    async def test_browser_rejects_invalid_wav_without_leaking_details(self):
+        def malformed(text, output):
+            output.setnchannels(2)
+            output.setsampwidth(2)
+            output.setframerate(22050)
+            output.writeframes(b"\0" * 400)
+
+        speech = SpeechSynthesizer(str(self.path))
+        speech._voice = types.SimpleNamespace(synthesize_wav=malformed)
+        with self.assertRaises(SpeechError) as caught:
+            await speech.synthesize_wav("Личный текст")
+        self.assertNotIn("Личный", str(caught.exception))
+
+    async def test_wav_and_telegram_share_the_same_busy_guard(self):
+        started, release = threading.Event(), threading.Event()
+        speech = SpeechSynthesizer(str(self.path))
+
+        def slow(text, deadline):
+            started.set()
+            release.wait(2)
+            return b"RIFF-test"
+
+        speech._synthesize_wav_sync = slow
+        call = asyncio.create_task(speech.synthesize_wav("Первый ответ"))
+        try:
+            await asyncio.to_thread(started.wait, 1)
+            with self.assertRaisesRegex(SpeechError, "предыдущий"):
+                await speech.synthesize("Второй ответ")
+        finally:
+            release.set()
+            await call
 
     async def test_encoder_failures_do_not_expose_stderr(self):
         speech = SpeechSynthesizer(str(self.path))

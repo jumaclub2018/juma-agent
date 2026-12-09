@@ -6,10 +6,8 @@ import json
 import logging
 import os
 import signal
-import threading
 import time
 from datetime import datetime, timedelta
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -20,6 +18,7 @@ from personal.connectors import ConnectorError, GoogleCalendar, Messenger
 from personal.engine import Engine, Outcome
 from personal.store import Store
 from personal.voice import VoiceError, VoiceTranscriber
+from personal.business import BusinessChats, RoutedMessenger, BUSINESS_UPDATES, available_alias
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -31,22 +30,6 @@ KEYBOARD = {"keyboard": [[{"text": "📅 Календарь"}, {"text": "✅ З�
             "resize_keyboard": True, "is_persistent": True,
             "input_field_placeholder": "Напиши поручение или запиши голосовое"}
 HEALTH = {"ready": False}
-
-
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path not in ("/", "/healthz", "/readyz"):
-            self.send_response(404); self.end_headers(); return
-        ready = bool(HEALTH.get("ready"))
-        body = json.dumps({"service": "personal-assistant", "version": VERSION, "ready": ready}).encode()
-        self.send_response(200 if ready else 503)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers(); self.wfile.write(body)
-
-    def log_message(self, *_):
-        pass
 
 
 def owned(update, owner, bot_username=""):
@@ -81,6 +64,9 @@ class Bot:
         self.wakeup = asyncio.Event()
         self.integration = {}
         self.username = ""
+        self.bot_id = 0
+        self.web = None
+        self.business = BusinessChats(store, owner, self.api)
         self.installed_at = self.store.get_state("installed_at")
         if self.installed_at is None:
             self.installed_at = int(time.time())
@@ -150,6 +136,15 @@ class Bot:
     async def initialize(self):
         me = await self.api("getMe")
         self.username = me.get("username", "")
+        self.bot_id = me.get("id", 0)
+        business_enabled = me.get("can_connect_to_business") is True
+        if not business_enabled:
+            try:
+                await self.api("setMySettings", {"can_connect_to_business": True})
+                verified = await self.api("getMe")
+                business_enabled = verified.get("can_connect_to_business") is True
+            except ConnectorError:
+                LOG.warning("secretary_mode_requires_setup")
         webhook = await self.api("getWebhookInfo")
         if webhook.get("url"):
             raise RuntimeError("Existing webhook is configured; polling startup refused")
@@ -166,7 +161,25 @@ class Bot:
             "ai": ai_result if isinstance(ai_result, dict) else {"status": "unavailable"},
             "speech": speech_result if isinstance(speech_result, dict) else {"status": "unavailable"},
             "max": {"status": "configured" if os.getenv("MAX_BOT_TOKEN") else "not_configured"},
+            "telegram_business": {"status": "ready" if business_enabled else "requires_botfather"},
         }
+        # A public, synthetic read checks the real server tools without sending
+        # any owner data or taking an external action. Check once per release.
+        if hasattr(self.engine, "web"):
+            previous_web = self.store.get_state("web_probe", {})
+            if previous_web.get("version") == VERSION and previous_web.get("status") in ("ready", "unavailable") and time.time() - previous_web.get("checked_at", 0) < 86400:
+                self.engine.web.status = previous_web["status"]
+                self.integration["web"] = {"status": previous_web["status"]}
+            else:
+                try:
+                    result = await asyncio.wait_for(self.engine.web.search("Найди официальную страницу Example Domain на example.com через поиск, затем прочитай её и назови заголовок. Нужна только одна короткая фраза со ссылкой."), timeout=55)
+                    self.integration["web"] = {"status": "ready" if result.get("sources") else "unavailable"}
+                except Exception:
+                    self.integration["web"] = {"status": "unavailable"}
+                    self.engine.web.status = "unavailable"
+                self.store.set_state("web_probe", {"version": VERSION, "checked_at": time.time(), **self.integration["web"]})
+        if hasattr(self.engine, "set_capabilities"):
+            self.engine.set_capabilities(self.integration)
         # Log availability only; connector dictionaries may contain account IDs.
         LOG.info("integration_check %s", json.dumps({"bot_username": self.username,
             **{name: {"status": state.get("status", "unavailable")} for name, state in self.integration.items()}}, ensure_ascii=False))
@@ -175,13 +188,15 @@ class Bot:
             # bodies or credentials; they make reconnect failures diagnosable.
             LOG.warning("calendar_connection %s", self.integration["calendar"]["error"])
         commands = [{"command": "start", "description": "Главное меню"},
+                    {"command": "web", "description": "Открыть разговор и подключения"},
                     {"command": "calendar", "description": "Ближайшие события"},
                     {"command": "tasks", "description": "Личные задачи"},
                     {"command": "notes", "description": "Заметки и идеи"},
                     {"command": "history", "description": "История поручений"},
                     {"command": "settings", "description": "Настройки и подключения"}]
         await self.api("setMyCommands", {"commands": commands, "scope": {"type": "chat", "chat_id": self.owner}})
-        await self.api("setChatMenuButton", {"chat_id": self.owner, "menu_button": {"type": "commands"}})
+        menu_button = {"type": "web_app", "text": "Помощник", "web_app": {"url": self.web.public_url}} if self.web else {"type": "commands"}
+        await self.api("setChatMenuButton", {"chat_id": self.owner, "menu_button": menu_button})
         interrupted = self.store.recover_interrupted()
         if interrupted:
             LOG.warning("interrupted_commands count=%s", len(interrupted))
@@ -194,9 +209,13 @@ class Bot:
         while not self.stopping.is_set():
             try:
                 updates = await self.api("getUpdates", {"offset": self.store.get_state("telegram_offset", 0), "timeout": 25,
-                         "limit": 30, "allowed_updates": ["message", "callback_query"]}, timeout=35)
+                         "limit": 30, "allowed_updates": ["message", "edited_message", "callback_query", "my_chat_member", *BUSINESS_UPDATES]}, timeout=35)
                 for update in updates:
                     uid = update["update_id"]
+                    # Third-party chat messages are cached as tool data only.
+                    # No chat message, including the owner's message elsewhere,
+                    # is promoted to an assistant command.
+                    await self.business.handle(update)
                     if owned(update, self.owner, self.username):
                         m = update.get("message", {})
                         # Do not execute old unhandled club commands on first migration.
@@ -253,6 +272,21 @@ class Bot:
             except ConnectorError: pass
             return await self.callback(cb.get("data", ""))
         m = update["message"]
+        if m.get("chat_shared"):
+            shared = m["chat_shared"]
+            if shared.get("request_id") != 7301: return "Неизвестный выбор группы"
+            chat_id = shared.get("chat_id")
+            if type(chat_id) is not int: return "Некорректный выбор группы"
+            chat = await self.api("getChat", {"chat_id": chat_id})
+            member = await self.api("getChatMember", {"chat_id": chat_id, "user_id": self.bot_id})
+            if chat.get("type") not in ("group", "supergroup") or member.get("status") not in ("administrator", "member"):
+                await self.say("Telegram ещё не дал боту доступ к выбранной группе. Добавь его в группу и выбери её снова.")
+                return "Группа требует доступа"
+            alias = clean_text(chat.get("title") or shared.get("title") or "Группа", 70)
+            alias = available_alias(self.store, alias, str(chat_id), chat_id, chat.get("username", ""))
+            self.store.bind_target(alias, "telegram", str(chat_id))
+            await self.say(f"Группа «{alias}» подключена. Теперь можно попросить прочитать новые сообщения или написать в неё. Поручения принимаю только здесь или на экране помощника.")
+            return "Подключена выбранная группа"
         text = (m.get("text") or "").strip()
         if any(m.get(k) for k in ("forward_origin", "forward_from", "forward_from_chat", "forward_sender_name")):
             await self.say("Это пересланное сообщение. Напиши поручение своим сообщением и добавь нужный текст.")
@@ -269,10 +303,17 @@ class Bot:
         menu = {"📅 Календарь": "/calendar", "✅ Задачи": "/tasks", "📝 Заметки": "/notes", "⚙️ Настройки": "/settings"}
         text = menu.get(text, text)
         command = text.split(" ", 1)[0].split("@")[0]
+        if text == "/start group":
+            await self.select_group(); return "Выбор группы"
         if command in ("/start", "/help"):
+            if self.web:
+                await self.open_web()
+                return "Открыт вход в помощника"
             voice_hint = "На голосовые отвечаю голосом." if self.voice_replies_enabled() else "На голосовые отвечаю текстом."
             await self.say("Твой личный помощник\n\nЗапиши голосовое или напиши, что сделать.\n\n«Запиши завтра в 12 встречу с арендодателем»\n«Перенеси её на 15 часов»\n«Добавь задачу заказать форму»\n«Запомни идею для школы…»\n\n" + voice_hint + " Текстовые поручения отмечаю 👍 в тихом режиме. Если чего-то не хватает — уточню. Время — московское.")
             return "Открыто главное меню"
+        if command == "/web":
+            await self.open_web(); return "Открыт вход в помощника"
         if command == "/calendar": return await self.calendar_menu()
         if command == "/tasks": return await self.tasks_menu()
         if command == "/notes": return await self.notes_menu()
@@ -398,7 +439,31 @@ class Bot:
     async def chats_menu(self):
         targets = self.store.list_targets()
         rows = [f"• {clean_text(t['alias'], 80)} ({t['platform']})" for t in targets]
-        await self.say("Подключённые чаты\n\n" + ("\n".join(rows) or "Пока нет.") + "\n\nДля Telegram добавь этого бота в нужную группу и напиши там от своего аккаунта:\n/bind Тренеры\n\nПосле этого здесь можно сказать: «Напиши в Тренеры…». Сообщение уйдёт от бота.\n\nMAX подключается отдельно через официальный токен бота.")
+        personal = self.business.status()
+        setup = "\nСначала в @BotFather включи для этого бота Secretary Mode — возможность подключать его к аккаунтам.\n" if self.integration.get("telegram_business", {}).get("status") == "requires_botfather" else ""
+        await self.say("Разрешённые чаты: " + str(len(targets)) + "\n\n" + ("\n".join(rows) or "Пока нет.") +
+            "\n\nЛичные диалоги Telegram: " + ("аккаунт подключён" if personal["status"] == "connected" else "нужно подключить аккаунт") +
+            setup +
+            "\nВ настройках Telegram найди подключение чат-бота к аккаунту (режим секретаря / Telegram для бизнеса). Выбери @" + (self.username or "jumaagent_bot") +
+            " и нужные личные чаты. Появятся новые сообщения после подключения; прежняя история не загружается. Автоответы выключены. Текст выбранных сообщений обрабатывается ИИ, когда ты просишь разобрать переписку." +
+            "\n\nДля группы добавь бота, затем напиши от своего аккаунта: /bind Тренеры. В группу он пишет от имени бота." +
+            "\n\nMAX: требуется отдельное подключение бота. Доступ ко всему личному аккаунту MAX не настроен.")
+
+    async def open_web(self):
+        if not self.web:
+            await self.say("Экран разговора ещё не настроен."); return
+        await self.say("Твой помощник\n\nОткрой экран разговора: один раз нажми «Начать разговор», дальше отвечай вслух. Там же — подключения, задачи и заметки.\n\nДля отдельного входа в Safari используй вторую кнопку. Ссылка личная, действует 5 минут и только один раз.",
+            {"inline_keyboard": [[{"text": "Открыть помощника", "web_app": {"url": self.web.public_url}}],
+                                 [{"text": "Войти через браузер", "url": self.web.mint_login_url()}]]})
+
+    async def select_group(self):
+        rights = {name: False for name in ("is_anonymous", "can_delete_messages", "can_manage_video_chats", "can_restrict_members",
+                   "can_promote_members", "can_change_info", "can_invite_users", "can_post_stories", "can_edit_stories", "can_delete_stories")}
+        rights["can_manage_chat"] = True
+        await self.say("Выбери группу, к которой хочешь дать помощнику доступ. Он сможет читать новые сообщения; отправлять будет только по твоему поручению. Текст сообщений обрабатывается ИИ, когда ты просишь разобрать переписку.",
+            {"keyboard": [[{"text": "Выбрать группу", "request_chat": {"request_id": 7301, "chat_is_channel": False,
+              "request_title": True, "user_administrator_rights": rights, "bot_administrator_rights": rights}}]],
+             "resize_keyboard": True, "one_time_keyboard": True})
 
     async def callback(self, data):
         if data == "calendar": return await self.calendar_menu()
@@ -413,13 +478,19 @@ class Bot:
         if data == "connections":
             cal = await self.calendar.probe()
             self.integration["calendar"] = cal
+            if hasattr(self.engine, "set_capabilities"):
+                self.engine.set_capabilities(self.integration)
             voice = self.integration.get("voice", {}).get("status", "unavailable")
             ai = self.integration.get("ai", {}).get("status", "unavailable")
             speech = self.integration.get("speech", {}).get("status", "unavailable")
-            await self.say("Подключения\n\nTelegram: подключён\nГолос: " + ("на сервере" if voice in ("ready", "available", "connected") else "требует проверки") +
+            targets = self.store.list_targets()
+            await self.say("Подключения\n\nTelegram-бот: работает\nРазрешённых чатов: " + str(len(targets)) +
+                "\nЛичный Telegram: " + ("выбранные диалоги подключены" if self.business.status()["status"] == "connected" else "не подключён") +
+                "\nГолос: " + ("на сервере" if voice in ("ready", "available", "connected") else "требует проверки") +
                 "\nGoogle Calendar: " + ("подключён" if cal.get("status") in ("connected", "ready") else "нужно обновить доступ Google") +
                 "\nИИ: " + ("подключён" if ai == "ready" else "требует проверки") +
                 "\nГолосовые ответы: " + ("готовы" if speech == "ready" else "требуют проверки") +
+                "\nЭкран разговора: " + ("доступен по /web" if self.web else "не настроен") +
                 "\nMAX: " + ("токен настроен" if os.getenv("MAX_BOT_TOKEN") else "ещё не подключён"))
             return "Проверка подключений"
         if data in ("taskadd", "noteadd"):
@@ -443,6 +514,8 @@ class Bot:
 
 async def main():
     from personal.speech import SpeechSynthesizer
+    from personal.web import WebAssistant
+    from personal.google_oauth import GoogleOAuth
 
     token = os.environ.get("AGENT_BOT_TOKEN", "")
     owner = int(os.environ.get("ADMIN_ID", "0"))
@@ -452,15 +525,21 @@ async def main():
     if os.getenv("RAILWAY_PROJECT_ID") and not os.getenv("RAILWAY_VOLUME_MOUNT_PATH"):
         raise RuntimeError("A persistent Railway volume is required")
     store = Store(str(data_path / "assistant.sqlite3"))
-    server = ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "8080"))), HealthHandler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
     async with httpx.AsyncClient(follow_redirects=False, timeout=30) as client:
-        calendar = GoogleCalendar(client, os.getenv("GOOGLE_TOKEN_JSON", ""), os.getenv("GOOGLE_CALENDAR_ID", "primary"))
+        stored_google = store.get_state("google_calendar_credentials")
+        calendar = GoogleCalendar(client, json.dumps(stored_google) if stored_google else os.getenv("GOOGLE_TOKEN_JSON", ""), os.getenv("GOOGLE_CALENDAR_ID", "primary"))
         messenger = Messenger(client, token, os.getenv("MAX_BOT_TOKEN", ""))
         voice = VoiceTranscriber(client, os.getenv("STT_MODEL_PATH", "/opt/voice-model"), os.getenv("OPENAI_API_KEY", ""))
         speech = SpeechSynthesizer(model_path=os.getenv("TTS_MODEL_PATH", "/opt/tts/ru_RU-dmitri-medium.onnx"))
         engine = Engine(client, store, calendar, messenger, os.getenv("ANTHROPIC_KEY", ""), os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5"))
         bot = Bot(client, store, owner, token, engine, voice, calendar, speech=speech)
+        engine.business = bot.business
+        engine.messenger = RoutedMessenger(messenger, bot.business)
+        public_url = os.getenv("ASSISTANT_PUBLIC_URL", "https://" + os.getenv("RAILWAY_PUBLIC_DOMAIN", "web-production-3f358.up.railway.app")).rstrip("/")
+        bot.google_oauth = GoogleOAuth(bot, public_url)
+        web = WebAssistant(bot, public_url, ready=lambda: HEALTH["ready"])
+        bot.web = web
+        await web.start("0.0.0.0", int(os.getenv("PORT", "8080")))
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT): loop.add_signal_handler(sig, bot.stopping.set)
         await bot.initialize()
@@ -471,7 +550,8 @@ async def main():
         try: await asyncio.wait_for(asyncio.shield(worker), timeout=25)
         except (asyncio.TimeoutError, asyncio.CancelledError): worker.cancel()
         await asyncio.gather(polling, worker, return_exceptions=True)
-    store.close(); server.shutdown()
+        await web.stop()
+    store.close()
 
 
 if __name__ == "__main__":
