@@ -29,6 +29,7 @@ from aiohttp import web
 from . import VERSION
 from .voice import VoiceError
 from .phone import valid_call_contact
+from .live import LiveVoice
 
 LOG = logging.getLogger("personal.web")
 COOKIE_NAME = "__Host-personal_session"
@@ -110,11 +111,14 @@ class WebAssistant:
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self._stopping = False
+        self.live_voice = LiveVoice(self)
         self.app = web.Application(client_max_size=MAX_AUDIO_BYTES,
                                    middlewares=[self._security])
         self.app.add_routes([
             web.get("/", self._index),
             web.get("/app.js", self._script),
+            web.get("/live.js", self._live_script),
+            web.get("/api/live/ws", self._live_socket),
             web.get("/speech-player.js", self._speech_script),
             web.get("/voice-settings.js", self._voice_settings_script),
             web.get("/telegram-account.js", self._telegram_account_script),
@@ -162,9 +166,11 @@ class WebAssistant:
         await self._runner.setup()
         self._site = web.TCPSite(self._runner, host, port)
         await self._site.start()
+        self.live_voice.start()
 
     async def stop(self) -> None:
         self._stopping = True
+        await self.live_voice.stop()
         if self._runner is not None:
             try:
                 await asyncio.wait_for(self._runner.cleanup(), timeout=6)
@@ -250,15 +256,14 @@ class WebAssistant:
             response = _error(500, "internal", "Не удалось обработать запрос. Проверь состояние поручения перед повтором.")
         return self._headers(response)
 
-    @staticmethod
-    def _headers(response):
+    def _headers(self, response):
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Permissions-Policy"] = "microphone=(self), camera=(), geolocation=()"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self'; "
-            "connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; "
+            f"connect-src 'self' {self.origin.replace('https://', 'wss://', 1).replace('http://', 'ws://', 1)}; img-src 'self' data:; media-src 'self' blob:; "
             "object-src 'none'; base-uri 'none'; form-action 'self'; "
             "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org https://*.t.me"
         )
@@ -407,6 +412,12 @@ class WebAssistant:
 
     async def _script(self, request):
         return self._static("app.js")
+
+    async def _live_script(self, request):
+        return self._static("live.js")
+
+    async def _live_socket(self, request):
+        return await self.live_voice.serve(request, request[OWNER_SESSION])
 
     async def _speech_script(self, request):
         return self._static("speech-player.js")
@@ -663,6 +674,7 @@ class WebAssistant:
             "tasks": self.store.list_tasks(), "notes": self.store.find_notes(),
             "google_oauth": self._google_status(),
             "voice_settings": self._voice_settings(),
+            "live_voice": self.live_voice.status(),
             "telegram_account": account,
             "chats": [{"alias": target.get("alias", ""), "platform": target.get("platform", ""), "kind": "bot"}
                       for target in targets if not str(target.get("chat_id", "")).startswith("business:")] + personal_chats,

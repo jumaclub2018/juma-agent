@@ -26,7 +26,8 @@ PY
 COPY personal ./personal
 COPY bot.py ./bot.py
 COPY web ./web
-RUN python -m compileall -q /app && mkdir -p /data
+COPY tests/test_live_voice.py ./tests/test_live_voice.py
+RUN python -m unittest discover -s tests -p test_live_voice.py && python -m compileall -q /app && mkdir -p /data
 RUN python - <<'PY'
 import asyncio
 import httpx

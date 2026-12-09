@@ -206,3 +206,8 @@ python3 -m compileall -q personal bot.py
 [Google Web OAuth](https://developers.google.com/identity/protocols/oauth2/web-server) ·
 [Anthropic web search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) ·
 [MAX Bot API](https://dev.max.ru/docs-api)
+
+
+## Живой голос OpenAI (1.6.0)
+
+Отдельный режим GPT-Live 1.1 использует серверную переменную `OPENAI_REALTIME_API_KEY`. Ключ не передаётся браузеру. Подключение только после авторизации владельца, явного запуска, проверки Origin и CSRF. Пробный режим работает по защищённому WebSocket; запись сессии у провайдера выключена. Модель передаёт предложения поручений, а текст выполняется только после явного подтверждения владельца в интерфейсе. Старый режим остаётся доступен. Лимит приложения — 5 минут за сессию, до 300 минут за 30 дней (резерв сохраняется при неподтверждённом закрытии), не общий лимит аккаунта API. Поручения обрабатываются существующим движком и его журналом.

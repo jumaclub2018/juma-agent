@@ -126,6 +126,7 @@
       const data = await api("/api/status");
       if (data.authenticated === false) { showLogin(); return null; }
       state.authenticated = true; state.status = data;
+      if (window.JumaLive) window.JumaLive.configure(data.live_voice);
       if (typeof data.csrf_token === "string") state.csrf = data.csrf_token;
       $("auth-screen").hidden = true; $("app").hidden = false; $("bottom-nav").hidden = false;
       $("browser-button").hidden = !isTelegram;

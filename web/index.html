@@ -14,6 +14,7 @@
   <script defer src="/speech-player.js"></script>
   <script defer src="/voice-settings.js"></script>
   <script defer src="/telegram-account.js"></script>
+  <script defer src="/live.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -67,6 +68,7 @@
           </div>
           <div class="voice-copy" aria-live="polite" aria-atomic="true"><span class="eyebrow" id="voice-eyebrow">МЕСТО ДЛЯ ТВОИХ ПЛАНОВ</span><h1 id="voice-title">Что сегодня сделаем?</h1><p id="voice-description">Начни разговор или напиши поручение.</p></div>
           <div class="voice-controls">
+            <button type="button" class="primary-button wide-button" id="live-open" hidden><svg class="icon"><use href="#i-mic"/></svg>Живой разговор OpenAI</button>
             <button type="button" class="primary-button" id="start-button"><svg class="icon"><use href="#i-mic"/></svg><span id="start-label">Начать разговор</span></button>
             <button type="button" class="secondary-button interrupt-button" id="interrupt-button" hidden><svg class="icon"><use href="#i-hand"/></svg><span>Перебить</span></button>
             <button type="button" class="end-button" id="end-button" hidden><svg class="icon"><use href="#i-stop"/></svg><span>Завершить</span></button>
@@ -120,6 +122,23 @@
     </nav>
   </div>
 
+  <dialog id="live-dialog" class="browser-dialog" aria-labelledby="live-title">
+    <div class="dialog-heading"><h2 id="live-title">Живой разговор · OpenAI</h2><button class="icon-button" id="live-close" type="button" aria-label="Закрыть"><svg class="icon"><use href="#i-close"/></svg></button></div>
+    <p id="live-state" role="status">Начни разговор, когда будешь готов.</p>
+    <p class="dialog-note">GPT-Live 1.1. Микрофон и ответы передаются OpenAI во время сеанса. До 5 минут за разговор, до 300 минут за 30 дней. Поручения выполняются после проверки распознанного текста.</p>
+    <label for="live-voice">Голос</label>
+    <select id="live-voice" class="secondary-button wide-button"><option value="marin">Marin</option><option value="coral">Coral</option><option value="shimmer">Shimmer</option></select>
+    <button id="live-start" type="button" class="primary-button wide-button">Начать разговор</button>
+    <button id="live-stop" type="button" class="end-button wide-button" hidden>Завершить разговор</button>
+    <p class="small-label">Ты</p><p id="live-user"></p>
+    <p class="small-label">JUMA</p><p id="live-assistant"></p>
+    <div id="live-review" class="soft-card" hidden><div>
+      <h2>Проверь поручение</h2><textarea id="live-command" rows="4" maxlength="6000" placeholder="Уточни, что нужно сделать" class="composer"></textarea>
+      <button id="live-confirm" type="button" class="primary-button wide-button">Выполнить</button>
+      <button id="live-cancel" type="button" class="secondary-button wide-button">Отменить</button>
+    </div></div>
+    <div id="live-result" aria-live="polite"></div>
+  </dialog>
   <dialog id="browser-dialog" class="browser-dialog" aria-labelledby="browser-dialog-title">
     <div class="dialog-heading"><h2 id="browser-dialog-title">Продолжить в браузере</h2><button class="icon-button" id="close-browser-dialog" type="button" aria-label="Закрыть"><svg class="icon"><use href="#i-close"/></svg></button></div>
     <p>Открой ссылку на своём телефоне. На следующем экране нажми «Продолжить на этом устройстве».</p>
