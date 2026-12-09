@@ -224,6 +224,7 @@
 
   async function startSession() {
     if (state.active || state.mode === "starting" || !state.authenticated) return;
+    window.JumaVoiceSettings.stop();
     const Audio = window.AudioContext || window.webkitAudioContext;
     if (!Audio || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.isSecureContext) {
       showNotice("Микрофон недоступен в этом окне. Открой помощника в Safari и попробуй ещё раз.", true); return;
@@ -297,6 +298,7 @@
     const wasOpen = state.active || state.mode === "starting";
     state.active = false; state.paused = paused; state.generation += 1;
     stopPlayback();
+    window.JumaVoiceSettings.stop();
     if (state.pollController) state.pollController.abort();
     if (state.postController) state.postController.abort();
     state.pollController = null; state.postController = null;
@@ -597,6 +599,7 @@
 
   function selectTab(tab) {
     if (!["talk", "connections", "things"].includes(tab)) return;
+    if (tab !== "connections") window.JumaVoiceSettings.stop();
     if (tab !== "talk" && (state.active || state.mode === "starting")) {
       stopSession({ paused: true, message: "Разговор на паузе. Продолжить можно во вкладке «Разговор»." });
     }
@@ -616,6 +619,7 @@
   }
   function renderConnections(data) {
     const list = $("connections-list"); list.replaceChildren();
+    window.JumaVoiceSettings.render(list, data, { api, refreshStatus, showNotice, safeMessage });
     const names = { calendar: "Google Календарь", telegram: "Telegram", max: "MAX", web: "Интернет" };
     const keys = ["calendar", "telegram", "max"];
     if (data.connections && data.connections.web) keys.push("web");

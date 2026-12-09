@@ -564,6 +564,8 @@ class Bot:
 
 async def main():
     from personal.speech import SpeechSynthesizer
+    from personal.cloud_speech import CloudSpeech
+    from personal.speech_router import SpeechRouter
     from personal.web import WebAssistant
     from personal.google_oauth import GoogleOAuth
 
@@ -580,7 +582,8 @@ async def main():
         calendar = GoogleCalendar(client, json.dumps(stored_google) if stored_google else os.getenv("GOOGLE_TOKEN_JSON", ""), os.getenv("GOOGLE_CALENDAR_ID", "primary"))
         messenger = Messenger(client, token, os.getenv("MAX_BOT_TOKEN", ""))
         voice = VoiceTranscriber(client, os.getenv("STT_MODEL_PATH", "/opt/voice-model"), os.getenv("OPENAI_API_KEY", ""))
-        speech = SpeechSynthesizer(model_path=os.getenv("TTS_MODEL_PATH", "/opt/tts/ru_RU-irina-medium.onnx"))
+        local_speech = SpeechSynthesizer(model_path=os.getenv("TTS_MODEL_PATH", "/opt/tts/ru_RU-irina-medium.onnx"))
+        speech = SpeechRouter(local_speech, CloudSpeech(client, store))
         engine = Engine(client, store, calendar, messenger, os.getenv("ANTHROPIC_KEY", ""), os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5"))
         bot = Bot(client, store, owner, token, engine, voice, calendar, speech=speech)
         engine.business = bot.business

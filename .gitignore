@@ -2,5 +2,7 @@ __pycache__/
 *.pyc
 .env*
 *.sqlite*
+elevenlabs.json
+.elevenlabs-*
 .venv/
 data/

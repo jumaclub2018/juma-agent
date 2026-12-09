@@ -51,7 +51,8 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name)
         for name, content in (("index.html", "<!doctype html><title>Помощник</title>"),
-                              ("app.js", "'use strict';"), ("speech-player.js", "'use strict';"), ("app.css", "body{color:black}")):
+                              ("app.js", "'use strict';"), ("speech-player.js", "'use strict';"),
+                              ("voice-settings.js", "'use strict';"), ("app.css", "body{color:black}")):
             (self.path / name).write_text(content)
         self.store = Store(self.path / "personal.sqlite3")
         self.engine = types.SimpleNamespace(
@@ -107,14 +108,15 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_public_shell_health_and_private_data_denied(self):
         self.store.add_note("Секрет", "Личное содержание", "note-key")
-        for path in ("/", "/app.js", "/speech-player.js", "/app.css", "/healthz"):
+        for path in ("/", "/app.js", "/speech-player.js", "/voice-settings.js", "/app.css", "/healthz"):
             response = await self.client.get(path)
             self.assertEqual(response.status, 200)
         for path in ("/api/status", "/api/turn/" + str(uuid.uuid4())):
             response = await self.client.get(path)
             self.assertEqual(response.status, 401)
             self.assertNotIn("Личное", await response.text())
-        for path in ("/api/turn", "/api/voice", "/api/speech", "/api/confirm", "/api/browser-link", "/api/google/start"):
+        for path in ("/api/turn", "/api/voice", "/api/speech", "/api/confirm", "/api/browser-link", "/api/google/start",
+                     "/api/voice-settings/voices", "/api/voice-settings/configure", "/api/voice-settings/disable"):
             response = await self.client.post(path, json={}, headers={"Origin": ORIGIN})
             self.assertEqual(response.status, 401)
         self.engine.run.assert_not_awaited()
@@ -488,6 +490,81 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.bot.google_oauth.complete.side_effect = ValueError("secret-code")
         failed = await self.client.get("/oauth/google/callback?state=wrong&code=secret-code", allow_redirects=False)
         self.assertEqual(failed.headers["Location"], ORIGIN + "/#google=error")
+
+
+    def install_cloud(self):
+        status = {"status": "ready", "configured": True, "enabled": True,
+                  "voice_name": "Анна", "gender": "female", "backend": "elevenlabs"}
+        cloud = types.SimpleNamespace(
+            inspect_key=AsyncMock(return_value={"voices": [{"id": "female-voice", "name": "Анна", "gender": "female"}]}),
+            configure=AsyncMock(return_value=status), take_preview=Mock(return_value=wav_bytes()),
+        )
+        self.bot.speech.cloud = cloud
+        self.bot.speech.config_status = Mock(return_value={"provider": "elevenlabs", "status": "ready",
+                                                          "voice_name": "Анна", "gender": "female", "cloud": status})
+        self.bot.speech.use_local = AsyncMock(return_value={"status": "ready", "backend": "piper"})
+        return cloud
+
+    async def test_voice_activation_uses_owner_session_and_reuses_safe_sample(self):
+        import base64
+        cloud = self.install_cloud()
+        await self.login()
+        response = await self.client.post("/api/voice-settings/configure",
+            json={"api_key": "synthetic-private-key", "voice_id": "female-voice"}, headers=self.auth)
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        self.assertNotIn("synthetic-private-key", await response.text())
+        self.assertEqual(base64.b64decode(payload["preview_wav_base64"]), wav_bytes())
+        self.assertEqual(payload["voice_settings"]["voice_name"], "Анна")
+        self.assertEqual(self.bot.integration["speech"]["status"], "ready")
+        cloud.configure.assert_awaited_once_with("synthetic-private-key", "female-voice")
+        cloud.take_preview.assert_called_once()
+        self.bot.speech.synthesize_wav.assert_not_awaited()
+        self.bot.api.assert_not_awaited()
+        self.engine.run.assert_not_awaited()
+
+    async def test_voice_setup_rejects_missing_csrf_and_foreign_origin(self):
+        cloud = self.install_cloud()
+        await self.login()
+        for path, body in (("voices", {"api_key": "synthetic-private-key"}),
+                           ("configure", {"api_key": "synthetic-private-key", "voice_id": "female-voice"}),
+                           ("disable", {})):
+            for headers in ({"Cookie": self.auth["Cookie"], "Origin": ORIGIN},
+                            {**self.auth, "Origin": "https://unrelated.example"}):
+                response = await self.client.post("/api/voice-settings/" + path, json=body, headers=headers)
+                self.assertEqual(response.status, 403)
+        cloud.configure.assert_not_awaited()
+        cloud.inspect_key.assert_not_awaited()
+        self.bot.speech.use_local.assert_not_awaited()
+
+    async def test_speech_waits_for_voice_configuration_to_finish(self):
+        cloud = self.install_cloud()
+        await self.login()
+        started, finish = asyncio.Event(), asyncio.Event()
+        async def configuring(*args):
+            started.set(); await finish.wait()
+            return {"status": "ready", "backend": "elevenlabs"}
+        cloud.configure.side_effect = configuring
+        operation = asyncio.create_task(self.client.post("/api/voice-settings/configure",
+            json={"api_key": "synthetic-private-key", "voice_id": "female-voice"}, headers=self.auth))
+        await started.wait()
+        blocked = await self.client.post("/api/speech", json={"text": "Ответ"}, headers=self.auth)
+        self.assertEqual(blocked.status, 409)
+        self.bot.speech.synthesize_wav.assert_not_awaited()
+        finish.set(); self.assertEqual((await operation).status, 200)
+
+    async def test_voice_selection_failure_keeps_previous_readiness_and_safe_error(self):
+        from personal.cloud_speech import CloudSpeechError
+        cloud = self.install_cloud()
+        await self.login()
+        original = dict(self.bot.integration["speech"])
+        cloud.configure.side_effect = CloudSpeechError("voice_unavailable")
+        response = await self.client.post("/api/voice-settings/configure",
+            json={"api_key": "synthetic-private-key", "voice_id": "other-voice"}, headers=self.auth)
+        self.assertEqual(response.status, 422)
+        self.assertEqual(self.bot.integration["speech"], original)
+        self.assertNotIn("synthetic-private-key", await response.text())
+        cloud.take_preview.assert_not_called()
 
 
 class WebConfigurationTests(unittest.TestCase):

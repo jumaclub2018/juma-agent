@@ -8,6 +8,7 @@ The Engine remains the sole authority for tools and their external effects.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import io
@@ -104,6 +105,7 @@ class WebAssistant:
         self._tasks: dict[str, asyncio.Task] = {}
         self._pending_id: str | None = None
         self._speech_task: asyncio.Task | None = None
+        self._voice_config_lock = asyncio.Lock()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self._stopping = False
@@ -113,6 +115,7 @@ class WebAssistant:
             web.get("/", self._index),
             web.get("/app.js", self._script),
             web.get("/speech-player.js", self._speech_script),
+            web.get("/voice-settings.js", self._voice_settings_script),
             web.get("/app.css", self._stylesheet),
             web.get("/call", self._call_page),
             web.get("/call.js", self._call_script),
@@ -127,6 +130,9 @@ class WebAssistant:
             web.get("/api/turn/{turn_id}", self._get_turn),
             web.post("/api/confirm", self._confirm),
             web.post("/api/speech", self._speech),
+            web.post("/api/voice-settings/voices", self._voice_choices),
+            web.post("/api/voice-settings/configure", self._voice_configure),
+            web.post("/api/voice-settings/disable", self._voice_disable),
             web.post("/api/google/configure", self._google_configure),
             web.post("/api/google/start", self._google_start),
             web.get("/oauth/google/callback", self._google_callback),
@@ -402,6 +408,9 @@ class WebAssistant:
     async def _speech_script(self, request):
         return self._static("speech-player.js")
 
+    async def _voice_settings_script(self, request):
+        return self._static("voice-settings.js")
+
     async def _stylesheet(self, request):
         return self._static("app.css")
 
@@ -426,6 +435,63 @@ class WebAssistant:
     def _integration(self, name):
         value = getattr(self.bot, "integration", {}).get(name, {})
         return value if isinstance(value, dict) else {}
+
+    def _voice_settings(self):
+        speech = getattr(self.bot, "speech", None)
+        if callable(getattr(speech, "config_status", None)):
+            return speech.config_status()
+        return {"provider": "piper", "status": self._integration("speech").get("status", "unavailable"),
+                "voice_name": "Ирина", "gender": "female", "cloud": {"status": "not_configured"}}
+
+    def _cloud_speech(self):
+        return getattr(getattr(self.bot, "speech", None), "cloud", None)
+
+    async def _voice_choices(self, request):
+        from .cloud_speech import CloudSpeechError
+        data = await self._json(request, {"api_key"})
+        service = self._cloud_speech()
+        if service is None:
+            return _error(503, "voice_setup", "Настройка голоса пока недоступна.")
+        try:
+            return web.json_response(await service.inspect_key(data["api_key"]))
+        except CloudSpeechError as exc:
+            return _error(422, exc.code, str(exc))
+
+    async def _voice_configure(self, request):
+        from .cloud_speech import CloudSpeechError
+        data = await self._json(request, {"api_key", "voice_id"})
+        service = self._cloud_speech()
+        if service is None:
+            return _error(503, "voice_setup", "Настройка голоса пока недоступна.")
+        if self._voice_config_lock.locked() or self._speech_task is not None and not self._speech_task.done():
+            return _error(409, "voice_busy", "Дождись завершения текущего голосового ответа.")
+        async with self._voice_config_lock:
+            try:
+                result = await service.configure(data["api_key"], data["voice_id"])
+                self.bot.integration["speech"] = result
+                preview = service.take_preview()
+                payload = {"voice_settings": self._voice_settings()}
+                if isinstance(preview, bytes) and len(preview) <= 512000:
+                    self._validate_wav(preview)
+                    payload["preview_wav_base64"] = base64.b64encode(preview).decode("ascii")
+                return web.json_response(payload)
+            except CloudSpeechError as exc:
+                return _error(422, exc.code, str(exc))
+
+    async def _voice_disable(self, request):
+        from .cloud_speech import CloudSpeechError
+        await self._json(request, set())
+        speech = getattr(self.bot, "speech", None)
+        if not callable(getattr(speech, "use_local", None)):
+            return _error(503, "voice_setup", "Настройка голоса пока недоступна.")
+        if self._voice_config_lock.locked() or self._speech_task is not None and not self._speech_task.done():
+            return _error(409, "voice_busy", "Дождись завершения текущего голосового ответа.")
+        async with self._voice_config_lock:
+            try:
+                self.bot.integration["speech"] = await speech.use_local()
+                return web.json_response({"voice_settings": self._voice_settings()})
+            except CloudSpeechError as exc:
+                return _error(422, exc.code, str(exc))
 
     async def _status(self, request):
         targets = self.store.list_targets()
@@ -493,7 +559,8 @@ class WebAssistant:
             "capabilities": {
                 "voice_input": self._integration("voice").get("status") == "ready",
                 "voice_output": bool(getattr(self.bot, "speech", None) and self._integration("speech").get("status") == "ready"),
-                "voice_name": "Ирина", "voice_gender": "female",
+                "voice_name": self._voice_settings().get("voice_name"),
+                "voice_gender": self._voice_settings().get("gender"),
                 "ai": self._integration("ai").get("status") == "ready",
                 "personal_telegram": business_connected, "full_telegram_history": False,
                 "personal_max": False, "phone_control": False,
@@ -502,6 +569,7 @@ class WebAssistant:
             },
             "tasks": self.store.list_tasks(), "notes": self.store.find_notes(),
             "google_oauth": self._google_status(),
+            "voice_settings": self._voice_settings(),
             "chats": [{"alias": target.get("alias", ""), "platform": target.get("platform", ""), "kind": "bot"}
                       for target in targets if not str(target.get("chat_id", "")).startswith("business:")] + personal_chats,
             "pending_turn": self._public_job(pending) if pending else None,
@@ -737,7 +805,7 @@ class WebAssistant:
         speech = getattr(self.bot, "speech", None)
         if speech is None or not callable(getattr(speech, "synthesize_wav", None)):
             return _error(503, "speech_unavailable", "Озвучивание сейчас недоступно. Текст ответа сохранён.")
-        if self._speech_task is not None and not self._speech_task.done():
+        if self._voice_config_lock.locked() or self._speech_task is not None and not self._speech_task.done():
             return _error(409, "speech_busy", "Предыдущий голосовой ответ ещё готовится.")
         self._speech_task = asyncio.create_task(speech.synthesize_wav(text), name="personal-web-speech")
         task = self._speech_task

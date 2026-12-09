@@ -3,6 +3,8 @@ tests
 __pycache__
 *.pyc
 *.sqlite*
+elevenlabs.json
+.elevenlabs-*
 .env*
 logs
 tools
