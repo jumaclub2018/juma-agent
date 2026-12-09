@@ -77,7 +77,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             if not self.responses:
                 raise AssertionError("Unexpected model request")
             response = self.responses.pop(0)
-            return httpx.Response(200, json={"content": response, "stop_reason": "tool_use"})
+            return httpx.Response(200, json=response if isinstance(response, dict) else {"content": response, "stop_reason": "tool_use"})
 
         self.client = httpx.AsyncClient(transport=httpx.MockTransport(transport))
         self.engine = Engine(self.client, self.store, self.calendar, self.messenger, "test-key")
@@ -453,6 +453,66 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("now_moscow", system[1]["text"])
         self.assertIn("женском роде", system[0]["text"])
         self.assertEqual(self.requests[0]["max_tokens"], 1200)
+
+    async def test_exact_task_list_finishes_after_read_without_another_model_call(self):
+        self.store.add_task("Позвонить в сервис", "2026-12-10", "task-a")
+        self.store.add_task("Заказать форму", None, "task-b")
+        self.responses = [[tool("list_tasks", {})]]
+        result = await self.engine.run(801, "Покажи мои задачи, пожалуйста")
+        self.assertEqual((result.kind, result.mutations), ("answer", 0))
+        self.assertIn("Незавершённых задач: 2", result.text)
+        self.assertIn("Позвонить в сервис; срок 2026-12-10", result.text)
+        self.assertIn("Заказать форму", result.text)
+        self.assertEqual(len(self.requests), 1)
+        self.assertFalse(self.messenger.calls)
+        self.assertFalse(self.calendar.created)
+
+    async def test_exact_note_list_returns_saved_titles_without_reformulation(self):
+        self.store.add_note("Идея школы", "Набрать новую группу", "note-a")
+        self.responses = [[tool("find_notes", {})]]
+        result = await self.engine.run(802, "Покажи список моих заметок")
+        self.assertEqual((result.kind, result.mutations), ("answer", 0))
+        self.assertIn("Идея школы", result.text)
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_task_read_shortcut_preserves_filters_and_later_actions(self):
+        self.store.add_task("Сегодня", "2026-12-09", "task-a")
+        self.store.add_task("Завтра", "2026-12-10", "task-b")
+        self.responses = [[tool("list_tasks", {})], [tool("finish", {"kind": "answer", "text": "На завтра — задача «Завтра»."})]]
+        result = await self.engine.run(803, "Какие у меня задачи на завтра?")
+        self.assertEqual(result.text, "На завтра — задача «Завтра».")
+        self.assertEqual(len(self.requests), 2)
+        self.responses = [[tool("list_tasks", {})], [tool("add_task", {"title": "Позвонить"}),
+            tool("finish", {"kind": "done", "text": "Показала список и добавила задачу."}, "call-2")]]
+        result = await self.engine.run(804, "Покажи задачи и добавь задачу Позвонить")
+        self.assertEqual((result.kind, result.mutations), ("done", 1))
+        self.assertEqual(len(self.store.list_tasks()), 3)
+        self.assertEqual(len(self.requests), 4)
+
+    async def test_task_count_does_not_claim_capped_list_is_full_total(self):
+        rows = [{"title": f"Задача {i}"} for i in range(100)]
+        self.responses = [[tool("list_tasks", {})]]
+        with patch.object(self.store, "list_tasks", return_value=[{**row, "id": str(i)} for i, row in enumerate(rows)]):
+            result = await self.engine.run(805, "Сколько у меня задач?")
+        self.assertIn("не меньше 100", result.text)
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_engine_timing_counts_model_usage_without_logging_content(self):
+        self.responses = [
+            {"content": [tool("find_notes", {"query": "private-test-phrase"})], "stop_reason": "tool_use",
+             "usage": {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 40}},
+            {"content": [tool("finish", {"kind": "answer", "text": "private-result-text"})], "stop_reason": "tool_use",
+             "usage": {"input_tokens": 5, "output_tokens": 6, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 8}},
+        ]
+        with self.assertLogs("personal.engine", level="INFO") as logs:
+            await self.engine.run(806, "Найди заметку private-test-phrase")
+        text = " ".join(logs.output)
+        for expected in ("model_calls=2", "input_tokens=15", "output_tokens=26", "cache_read_tokens=37",
+                         "cache_write_tokens=48", "tools=find_notes,finish", "outcome=answer"):
+            self.assertIn(expected, text)
+        self.assertRegex(text, r"model_ms=\d+ tool_ms=\d+ lock_wait_ms=\d+ total_ms=\d+")
+        for private in ("private-test-phrase", "private-result-text", "test-key", "Найди заметку"):
+            self.assertNotIn(private, text)
 
     async def test_decorated_duplicate_contact_does_not_hide_ambiguity(self):
         self.store.bind_target("Илья Рощин", "telegram", "business:test:200")

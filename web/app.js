@@ -578,19 +578,15 @@
     const context = state.audio;
     setMode("synthesizing");
     try {
-      const bytes = await api("/api/speech", { method: "POST", body: { text: shortSpeech(text) }, binary: true, signal: controller.signal, timeout: 75000 });
-      if (!state.active || generation !== state.speechGeneration || context !== state.audio) return;
-      const buffer = await context.decodeAudioData(bytes);
-      if (!state.active || generation !== state.speechGeneration || context !== state.audio) return;
-      await context.resume();
-      const source = context.createBufferSource(); source.buffer = buffer; source.connect(context.destination);
-      state.playback = source; setMode("speaking");
-      source.onended = () => {
-        source.disconnect();
-        if (state.playback === source) state.playback = null;
-        if (state.active && generation === state.speechGeneration) resumeListening();
-      };
-      source.start();
+      await window.JumaSpeech.playReply({
+        text: shortSpeech(text), context, signal: controller.signal,
+        fetchAudio: (chunk, signal) => api("/api/speech", {
+          method: "POST", body: { text: chunk }, binary: true, signal, timeout: 75000,
+        }),
+        onState: (mode) => { if (generation === state.speechGeneration && state.active) setMode(mode); },
+        onSource: (source) => { if (generation === state.speechGeneration) state.playback = source; },
+      });
+      if (state.active && generation === state.speechGeneration && context === state.audio) resumeListening();
     } catch (error) {
       if (controller.signal.aborted || generation !== state.speechGeneration) return;
       if (error.status === 401) { showLogin(error.message); return; }

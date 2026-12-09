@@ -17,6 +17,7 @@ from personal.speech import (
     MAX_SPEECH_CHARS,
     SpeechError,
     SpeechSynthesizer,
+    _cpu_thread_count,
     prepare_speech_text,
 )
 
@@ -55,19 +56,78 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
 
         def load(*args, **kwargs):
             calls.append((args, kwargs))
+            return "fixture-session"
+
+        class Options:
+            def __init__(self):
+                self.entries = {}
+
+            def add_session_config_entry(self, key, value):
+                self.entries[key] = value
+
+        voice_args = []
+        def voice(**kwargs):
+            voice_args.append(kwargs)
             return self.fake_voice()
 
-        module = types.SimpleNamespace(PiperVoice=types.SimpleNamespace(load=load))
-        speech = SpeechSynthesizer(str(self.path))
-        with patch.dict("sys.modules", {"piper_tts": module}):
+        module = types.SimpleNamespace(PiperVoice=voice, PiperConfig=types.SimpleNamespace(from_dict=lambda value: value))
+        ort = types.SimpleNamespace(SessionOptions=Options, InferenceSession=load,
+            ExecutionMode=types.SimpleNamespace(ORT_SEQUENTIAL="sequential"))
+        with patch("personal.speech._cpu_thread_count", return_value=2):
+            speech = SpeechSynthesizer(str(self.path))
+        with patch.dict("sys.modules", {"piper_tts": module, "onnxruntime": ort}):
             first = await speech.warmup()
             second = await speech.warmup()
         self.assertEqual(first["status"], "ready")
         self.assertEqual(first["format"], "ogg")
         self.assertEqual(first, second)
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0], ((str(self.path),), {"use_cuda": False}))
+        self.assertEqual(calls[0][0], (str(self.path),))
+        self.assertEqual(calls[0][1]["providers"], ["CPUExecutionProvider"])
+        options = calls[0][1]["sess_options"]
+        self.assertEqual(options.intra_op_num_threads, 2)
+        self.assertEqual(options.inter_op_num_threads, 1)
+        self.assertEqual(options.execution_mode, "sequential")
+        self.assertEqual(options.entries, {"session.intra_op.allow_spinning": "0", "session.inter_op.allow_spinning": "0"})
+        self.assertEqual(voice_args[0]["session"], "fixture-session")
+        self.assertEqual(voice_args[0]["download_dir"], self.path.parent)
+        self.assertEqual(first["cpu_threads"], 2)
         self.assertEqual(DEFAULT_MODEL_PATH, "/opt/tts/ru_RU-irina-medium.onnx")
+
+    def test_cpu_count_respects_v2_quotas_instead_of_host_core_count(self):
+        root = Path(self.tmp.name)
+        proc = root / "proc-cgroup"
+        proc.write_text("0::/\n")
+        with patch("personal.speech.os.sched_getaffinity", return_value=set(range(64))):
+            for quota, expected in [("200000 100000", 2), ("100000 100000", 1),
+                                    ("50000 100000", 1), ("max 100000", 2), ("bad", 2)]:
+                with self.subTest(quota=quota):
+                    (root / "cpu.max").write_text(quota)
+                    self.assertEqual(_cpu_thread_count(root, proc), expected)
+
+    def test_cpu_count_respects_nested_parent_quota_and_affinity(self):
+        root = Path(self.tmp.name)
+        (root / "cpu.max").write_text("max 100000")
+        (root / "service" / "worker").mkdir(parents=True)
+        (root / "service" / "cpu.max").write_text("100000 100000")
+        (root / "service" / "worker" / "cpu.max").write_text("max 100000")
+        proc = root / "proc-cgroup"
+        proc.write_text("0::/service/worker\n")
+        with patch("personal.speech.os.sched_getaffinity", return_value=set(range(64))):
+            self.assertEqual(_cpu_thread_count(root, proc), 1)
+        proc.write_text("0::/\n")
+        with patch("personal.speech.os.sched_getaffinity", return_value={0}):
+            self.assertEqual(_cpu_thread_count(root, proc), 1)
+
+    def test_cpu_count_respects_legacy_cgroup_quota(self):
+        root = Path(self.tmp.name)
+        (root / "cpu" / "service").mkdir(parents=True)
+        (root / "cpu" / "service" / "cpu.cfs_quota_us").write_text("100000")
+        (root / "cpu" / "service" / "cpu.cfs_period_us").write_text("100000")
+        proc = root / "proc-cgroup"
+        proc.write_text("2:cpu,cpuacct:/service\n")
+        with patch("personal.speech.os.sched_getaffinity", return_value=set(range(64))):
+            self.assertEqual(_cpu_thread_count(root, proc), 1)
 
     async def test_warmup_exercises_real_synthesis_path_once(self):
         spoken = []
@@ -77,7 +137,8 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
         second = await speech.warmup()
         self.assertEqual(first, second)
         self.assertEqual(first["voice"], "ru_RU-irina-medium")
-        self.assertEqual(spoken, ["Я готова помочь."])
+        self.assertEqual(spoken, ["Я готова помочь.",
+                                 "Я готова помочь. Скажи, что нужно сделать, и я проверю результат."])
 
     async def test_failed_warmup_never_reports_ready_on_retry(self):
         def malformed(text, output):

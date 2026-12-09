@@ -112,6 +112,7 @@ class WebAssistant:
         self.app.add_routes([
             web.get("/", self._index),
             web.get("/app.js", self._script),
+            web.get("/speech-player.js", self._speech_script),
             web.get("/app.css", self._stylesheet),
             web.get("/call", self._call_page),
             web.get("/call.js", self._call_script),
@@ -397,6 +398,9 @@ class WebAssistant:
 
     async def _script(self, request):
         return self._static("app.js")
+
+    async def _speech_script(self, request):
+        return self._static("speech-player.js")
 
     async def _stylesheet(self, request):
         return self._static("app.css")

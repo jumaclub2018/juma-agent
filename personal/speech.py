@@ -15,6 +15,7 @@ import asyncio
 import html
 import io
 import json
+import logging
 import os
 import re
 import subprocess
@@ -34,6 +35,58 @@ MAX_AUDIO_SECONDS = 120
 MAX_WAV_BYTES = 12 * 1024 * 1024
 MAX_OGG_BYTES = 2 * 1024 * 1024
 T = TypeVar("T")
+LOG = logging.getLogger("personal.speech")
+
+
+def _cpu_thread_count(cgroup_root: Path = Path("/sys/fs/cgroup"),
+                      proc_cgroup: Path = Path("/proc/self/cgroup")) -> int:
+    """Use at most two CPU workers, respecting affinity and Linux CPU quotas.
+
+    ONNX Runtime's default creates workers for host cores; a container's CPU
+    quota can be much smaller. Competing/spinning workers can then consume the
+    quota before useful synthesis work gets scheduled.
+    """
+    limits = [2]
+    try:
+        limits.append(max(1, len(os.sched_getaffinity(0))))
+    except (AttributeError, OSError):
+        limits.append(max(1, os.cpu_count() or 1))
+    v2_dirs = {cgroup_root}
+    v1_dirs = {cgroup_root, cgroup_root / "cpu", cgroup_root / "cpu,cpuacct"}
+    try:
+        for line in proc_cgroup.read_text(encoding="utf-8").splitlines():
+            _, controllers, relative = line.split(":", 2)
+            parts = Path(relative.lstrip("/")).parts
+            if ".." in parts:
+                continue
+            mounts = [cgroup_root] if not controllers else (
+                [cgroup_root / "cpu", cgroup_root / "cpu,cpuacct"]
+                if "cpu" in controllers.split(",") else []
+            )
+            for mount in mounts:
+                current = mount.joinpath(*parts)
+                destinations = v2_dirs if not controllers else v1_dirs
+                while current != mount:
+                    destinations.add(current)
+                    current = current.parent
+    except (OSError, ValueError, UnicodeError):
+        pass
+    for directory in v2_dirs:
+        try:
+            quota, period = (directory / "cpu.max").read_text().split()
+            if quota != "max" and int(quota) > 0 and int(period) > 0:
+                limits.append(max(1, int(quota) // int(period)))
+        except (OSError, ValueError):
+            pass
+    for directory in v1_dirs:
+        try:
+            quota = int((directory / "cpu.cfs_quota_us").read_text())
+            period = int((directory / "cpu.cfs_period_us").read_text())
+            if quota > 0 and period > 0:
+                limits.append(max(1, quota // period))
+        except (OSError, ValueError):
+            pass
+    return min(limits)
 
 
 class SpeechError(Exception):
@@ -84,6 +137,7 @@ class SpeechSynthesizer:
         self.model_path = Path(model_path)
         self._voice = None
         self._warmed = False
+        self._threads = _cpu_thread_count()
         self._lock = asyncio.Lock()
         self._inflight: asyncio.Task | None = None
 
@@ -112,9 +166,27 @@ class SpeechSynthesizer:
             # Russian eSpeak voice is supported by this application.
             raise SpeechError("Нужна локальная русская модель голоса Piper.")
         try:
-            from piper_tts import PiperVoice
+            import onnxruntime
+            from piper_tts import PiperConfig, PiperVoice
 
-            self._voice = PiperVoice.load(str(self.model_path), use_cuda=False)
+            options = onnxruntime.SessionOptions()
+            options.intra_op_num_threads = self._threads
+            options.inter_op_num_threads = 1
+            options.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+            options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+            # PiperVoice.load does not expose session options. Construct the
+            # same CPU session explicitly without changing model precision,
+            # synthesis settings, phonemization or speaking speed.
+            self._voice = PiperVoice(
+                config=PiperConfig.from_dict(config),
+                session=onnxruntime.InferenceSession(
+                    str(self.model_path), sess_options=options,
+                    providers=["CPUExecutionProvider"],
+                ),
+                download_dir=self.model_path.parent,
+            )
+            LOG.info("speech_model_ready backend=piper cpu_threads=%d", self._threads)
         except Exception:
             raise SpeechError("Не удалось загрузить локальную модель голоса.") from None
 
@@ -124,6 +196,7 @@ class SpeechSynthesizer:
             "backend": "piper",
             "format": "ogg",
             "voice": self.model_path.stem,
+            "cpu_threads": self._threads,
         }
 
     def _warmup_sync(self) -> dict:
@@ -131,6 +204,13 @@ class SpeechSynthesizer:
         # Initialize phonemization and inference before accepting the first
         # conversation. Loading weights alone does not exercise either stage.
         self._synthesize_wav_sync("Я готова помочь.", time.monotonic() + SPEECH_TIMEOUT_SECONDS)
+        # A fixed public phrase measures actual synthesis on the deployed CPU,
+        # after phonemization has initialized. No owner text/audio is involved.
+        probe = "Я готова помочь. Скажи, что нужно сделать, и я проверю результат."
+        started = time.perf_counter()
+        self._synthesize_wav_sync(probe, time.monotonic() + SPEECH_TIMEOUT_SECONDS)
+        LOG.info("speech_probe backend=piper chars=%d elapsed_ms=%d cpu_threads=%d",
+                 len(probe), round((time.perf_counter() - started) * 1000), self._threads)
         self._warmed = True
         return self._ready()
 

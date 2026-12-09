@@ -51,7 +51,7 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name)
         for name, content in (("index.html", "<!doctype html><title>Помощник</title>"),
-                              ("app.js", "'use strict';"), ("app.css", "body{color:black}")):
+                              ("app.js", "'use strict';"), ("speech-player.js", "'use strict';"), ("app.css", "body{color:black}")):
             (self.path / name).write_text(content)
         self.store = Store(self.path / "personal.sqlite3")
         self.engine = types.SimpleNamespace(
@@ -107,7 +107,7 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_public_shell_health_and_private_data_denied(self):
         self.store.add_note("Секрет", "Личное содержание", "note-key")
-        for path in ("/", "/app.js", "/app.css", "/healthz"):
+        for path in ("/", "/app.js", "/speech-player.js", "/app.css", "/healthz"):
             response = await self.client.get(path)
             self.assertEqual(response.status, 200)
         for path in ("/api/status", "/api/turn/" + str(uuid.uuid4())):

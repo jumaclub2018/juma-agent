@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import secrets
 import time
@@ -18,6 +19,7 @@ from .recipients import address_context, alias_candidates, mentioned_recipients,
 from .web_tools import WebTools
 
 MOSCOW = ZoneInfo("Europe/Moscow")
+LOG = logging.getLogger("personal.engine")
 
 
 def spec(name, description, properties, required=()):
@@ -212,7 +214,9 @@ class Engine:
             return Outcome("error", "Некорректная сессия поручения. Открой помощника заново.")
         if not isinstance(text, str) or not text.strip() or len(text) > 16000:
             return Outcome("error", "Нужно непустое короткое поручение.")
+        waiting = time.perf_counter()
         async with self._run_lock:
+            lock_wait_ms = round((time.perf_counter() - waiting) * 1000)
             clarification_key = conversation_key("pending_clarification", conversation)
             deletion_key = conversation_key("pending_delete", conversation)
             state_key = f"engine_run:{update_id}"
@@ -238,7 +242,7 @@ class Engine:
             self.store.set_state(clarification_key, None)
             self.store.set_state(state_key, {"status": "running", "input_hash": digest})
             try:
-                outcome = await self._run(update_id, text, effective, conversation=conversation)
+                outcome = await self._run(update_id, text, effective, conversation=conversation, lock_wait_ms=lock_wait_ms)
             except Exception:
                 self.store.set_state(state_key, {"status": "unknown", "input_hash": digest})
                 return self._finish(Outcome("error", "Выполнение прервано. Часть действий могла выполниться; проверь историю перед повтором."), conversation=conversation)
@@ -247,17 +251,27 @@ class Engine:
             self.store.set_state(state_key, {"status": "finished", "input_hash": digest, "outcome": asdict(outcome)})
             return outcome
 
-    async def _run(self, update_id: int | str, text: str, authorized_text: str, *, conversation: str = "telegram") -> Outcome:
+    async def _run(self, update_id: int | str, text: str, authorized_text: str, *, conversation: str = "telegram", lock_wait_ms=0) -> Outcome:
         if not self.api_key:
             return Outcome("error", "Доступ к ИИ не настроен. Кнопки задач и заметок доступны.")
         now = datetime.now(MOSCOW).isoformat(timespec="minutes")
         sources = []
         call_contacts = []
         web_warning = ""
+        started = time.perf_counter()
+        metrics = {"model_ms": 0, "tool_ms": 0, "model_calls": 0, "input_tokens": 0, "output_tokens": 0,
+                   "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "tools": []}
         def finish(outcome):
             if web_warning and web_warning not in outcome.text:
                 outcome.text = web_warning + "\n" + outcome.text
             if call_contacts: outcome.call_contacts = list(call_contacts)
+            # Operation names and aggregate counters only: never log text,
+            # arguments, contact names, IDs, transcripts, or upstream bodies.
+            LOG.info("engine_timing trace=%s model_calls=%d model_ms=%d tool_ms=%d lock_wait_ms=%d total_ms=%d input_tokens=%d output_tokens=%d cache_read_tokens=%d cache_write_tokens=%d tools=%s outcome=%s",
+                     hashlib.sha256(str(update_id).encode()).hexdigest()[:10], metrics["model_calls"], metrics["model_ms"],
+                     metrics["tool_ms"], lock_wait_ms, round((time.perf_counter() - started) * 1000),
+                     metrics["input_tokens"], metrics["output_tokens"], metrics["cache_read_input_tokens"],
+                     metrics["cache_creation_input_tokens"], ",".join(metrics["tools"]), outcome.kind)
             return self._finish(outcome, conversation=conversation, sources=sources)
         policy = """Ты личная голосовая помощница Егора на iPhone. Часовой пояс Europe/Moscow.
 Выполняй прямые поручения доступными инструментами. Общайся по-русски кратко и понятно.
@@ -302,8 +316,13 @@ class Engine:
                            and (t["name"] != "read_telegram_chat" or self.business is not None)]
         for _ in range(7):
             try:
-                r = await self.client.post("https://api.anthropic.com/v1/messages", headers=self.headers,
-                    json={"model": self.model, "max_tokens": min(2400, max(1200, 600 + len(text) // 2)), "system": system, "messages": messages, "tools": available_tools}, timeout=75)
+                model_started = time.perf_counter()
+                metrics["model_calls"] += 1
+                try:
+                    r = await self.client.post("https://api.anthropic.com/v1/messages", headers=self.headers,
+                        json={"model": self.model, "max_tokens": min(2400, max(1200, 600 + len(text) // 2)), "system": system, "messages": messages, "tools": available_tools}, timeout=75)
+                finally:
+                    metrics["model_ms"] += round((time.perf_counter() - model_started) * 1000)
                 if r.status_code != 200:
                     msg = "ИИ временно недоступен. Попробуй чуть позже."
                     if r.status_code in (401, 403): msg = "Ключ ИИ требует проверки в настройках сервера."
@@ -312,6 +331,10 @@ class Engine:
                     return finish(Outcome("error", msg, mutations))
                 data = r.json()
                 content = data.get("content", [])
+                usage = data.get("usage", {})
+                if isinstance(usage, dict):
+                    for key in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+                        if type(usage.get(key)) is int: metrics[key] += max(0, usage[key])
             except (httpx.HTTPError, ValueError):
                 return finish(Outcome("error", "ИИ не ответил вовремя." + (" Часть действий уже выполнена; проверь историю." if mutations else ""), mutations))
             blocks = [b for b in content if b.get("type") == "tool_use"]
@@ -326,6 +349,7 @@ class Engine:
                 name, args = block.get("name"), block.get("input")
                 try:
                     validate_tool(name, args)
+                    metrics["tools"].append(name)
                     action_count += 1
                     if action_count > 14:
                         raise ConnectorError("Поручение слишком большое. Раздели его на несколько частей.")
@@ -342,7 +366,11 @@ class Engine:
                         if web_calls >= 1:
                             raise ConnectorError("Поиск по этому поручению уже выполнен. Для дополнительного поиска уточни запрос отдельным поручением.")
                         web_calls += 1
-                    result = await self._execute(update_id, authorized_text, name, args, observed_events, observed_tasks, conversation=conversation)
+                    tool_started = time.perf_counter()
+                    try:
+                        result = await self._execute(update_id, authorized_text, name, args, observed_events, observed_tasks, conversation=conversation)
+                    finally:
+                        metrics["tool_ms"] += round((time.perf_counter() - tool_started) * 1000)
                     if name in {"search_web", "find_business_phone"}:
                         known = {s["url"] for s in sources}
                         sources.extend(s for s in result.get("sources", []) if s["url"] not in known)
@@ -357,6 +385,10 @@ class Engine:
                         if result.get("status") == "not_found":
                             prefix = "Предыдущие действия выполнены. " if mutations else ""
                             return finish(Outcome("answer", prefix + result["text"], mutations))
+                    if len(blocks) == 1 and not mutations:
+                        ready_answer = self._ready_read_answer(authorized_text, name, args, result)
+                        if ready_answer is not None:
+                            return finish(Outcome("answer", ready_answer))
                     if name in MUTATIONS: mutations += 1
                     if name == "send_message" and len(blocks) == 1 and self._single_send(authorized_text):
                         label = "Telegram" if result["platform"] == "telegram" else "MAX"
@@ -388,6 +420,43 @@ class Engine:
                 outcome.text = outcome.text.rstrip() + "\n\nИсточники:\n" + "\n".join(missing)
         self.store.save_message("assistant", outcome.text[:7000], conversation=conversation)
         return outcome
+
+    @staticmethod
+    def _ready_read_answer(text, name, args, result):
+        """Only complete, explicitly requested reads skip model reformulation.
+
+        Filtering, reasoning, comparisons and compound plans continue normally.
+        No mutation is dispatched or authorized through this shortcut.
+        """
+        if not isinstance(result, dict) or "\n" in text: return None
+        direct = instruction_text(text).casefold().replace("ё", "е").strip(" .!?")
+        direct = re.sub(r"^(?:пожалуйста[,]?\s+)", "", direct)
+        direct = re.sub(r"[, ]+пожалуйста$", "", direct)
+        direct = re.sub(r"\s+", " ", direct)
+        task_request = r"(?:покажи(?: мне)?(?: мои| все)?(?: незавершенные)? задачи|список(?: моих)?(?: незавершенных)? задач|какие у меня(?: незавершенные)? задачи|сколько у меня(?: незавершенных)? задач)"
+        note_request = r"(?:покажи(?: мне)? список(?: моих)? заметок|список(?: моих)? заметок)"
+        if name == "list_tasks" and re.fullmatch(task_request, direct):
+            records = result.get("tasks")
+            if not isinstance(records, list): return None
+            if not records: return "Сейчас незавершённых задач нет."
+            count = f"не меньше {len(records)}" if len(records) >= 100 else str(len(records))
+            if direct.startswith("сколько"): return f"Незавершённых задач: {count}."
+            label, field = f"Незавершённых задач: {count}.", "tasks"
+        elif name == "find_notes" and not args.get("query") and re.fullmatch(note_request, direct):
+            records = result.get("notes")
+            if not isinstance(records, list): return None
+            if not records: return "Сохранённых заметок пока нет."
+            label, field = "Последние сохранённые заметки:", "notes"
+        else:
+            return None
+        if not all(isinstance(item, dict) and isinstance(item.get("title"), str) for item in records): return None
+        rows = []
+        for item in records[:20]:
+            title = " ".join(item["title"].split())[:160]
+            due = f"; срок {item['due']}" if field == "tasks" and item.get("due") else ""
+            rows.append(f"• {title}{due}")
+        if len(records) > 20: rows.append(f"Ещё в этом списке: {len(records) - 20}.")
+        return label + "\n" + "\n".join(rows)
 
     @staticmethod
     def _single_send(text):
