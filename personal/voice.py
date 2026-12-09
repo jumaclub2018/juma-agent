@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
+import logging
 import math
 import re
 import threading
+import wave
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -21,6 +24,50 @@ import httpx
 MAX_AUDIO_BYTES = 20 * 1024 * 1024
 MAX_AUDIO_SECONDS = 180
 MAX_TRANSCRIPT_CHARS = 6000
+LOG = logging.getLogger("personal.voice")
+
+
+def _log_failure(stage: str, exc: BaseException) -> None:
+    """Log code locations only: never exception messages, audio, text or locals."""
+    frames = []
+    tb = exc.__traceback__
+    while tb is not None and len(frames) < 12:
+        code = tb.tb_frame.f_code
+        filename = re.sub(r"[^A-Za-z0-9_.-]", "_", Path(code.co_filename).name)[:80]
+        function = re.sub(r"[^A-Za-z0-9_]", "_", code.co_name)[:80]
+        frames.append(f"{filename}:{tb.tb_lineno}:{function}")
+        tb = tb.tb_next
+    error_type = re.sub(r"[^A-Za-z0-9_]", "_", type(exc).__name__)[:80]
+    LOG.error("voice_failure stage=%s exception=%s frames=%s", stage, error_type, json.dumps(frames))
+
+
+def decoder_selftest() -> dict:
+    """Exercise the real installed decoder on synthetic 100 ms PCM silence.
+
+    Loading Whisper weights alone does not test PyAV compatibility. In particular,
+    faster-whisper 1.2.1 passes metadata_errors to av.open; PyAV 19 removed that
+    parameter. This small, non-user fixture must decode before voice is ready.
+    """
+    try:
+        import av
+        import numpy as np
+        from faster_whisper.audio import decode_audio
+
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(16000)
+            writer.writeframes(b"\x00\x00" * 1600)
+        buffer.seek(0)
+        decoded = decode_audio(buffer, sampling_rate=16000)
+        if decoded.ndim != 1 or len(decoded) != 1600 or decoded.dtype != np.float32 or not np.isfinite(decoded).all():
+            raise RuntimeError("Unexpected synthetic decoder result")
+        return {"status": "ready", "decoded_samples": len(decoded), "sample_rate": 16000,
+                "av_version": re.sub(r"[^A-Za-z0-9_.+-]", "_", str(av.__version__))[:40]}
+    except Exception as exc:
+        _log_failure("decoder_selftest", exc)
+        raise VoiceError("Голосовой модуль не прошёл проверку декодирования. Пока можно написать текстом.") from None
 
 
 class VoiceError(RuntimeError):
@@ -40,6 +87,7 @@ class VoiceTranscriber:
         self.openai_key = openai_key.strip()
         self.openai_model = openai_model.strip() or "gpt-transcribe"
         self._model: Any = None
+        self._decoder_checked = False
         self._lock = threading.RLock()
         self._semaphore = asyncio.Semaphore(1)
 
@@ -67,8 +115,17 @@ class VoiceTranscriber:
             self._check_cloud_status(response.status_code)
             return {"status": "ready", "backend": "openai", "model": self.openai_model}
         async with self._semaphore:
-            await asyncio.to_thread(self._load_local)
-        return {"status": "ready", "backend": "local", "device": "cpu", "precision": "int8"}
+            await asyncio.to_thread(self._warmup_local)
+        return {"status": "ready", "backend": "local", "device": "cpu", "precision": "int8", "decoder": "ready"}
+
+    def _warmup_local(self) -> None:
+        with self._lock:
+            if not self._decoder_checked:
+                result = decoder_selftest()
+                self._decoder_checked = True
+                LOG.info("voice_decoder_ready av_version=%s decoded_samples=%s sample_rate=%s",
+                         result["av_version"], result["decoded_samples"], result["sample_rate"])
+            self._load_local()
 
     def _load_local(self) -> Any:
         # A thread lock also covers cancellation of asyncio.to_thread: cancellation
@@ -92,7 +149,8 @@ class VoiceTranscriber:
                     num_workers=1,
                     local_files_only=True,
                 )
-            except Exception:
+            except Exception as exc:
+                _log_failure("model_load", exc)
                 raise VoiceError("Не удалось запустить голосовой модуль. Пока можно написать текстом.") from None
             return self._model
 
@@ -150,6 +208,7 @@ class VoiceTranscriber:
     def _local_transcribe(self, audio: bytes) -> str:
         with self._lock:
             model = self._load_local()
+            stage = "transcribe"
             try:
                 segments, info = model.transcribe(
                     io.BytesIO(audio),
@@ -165,6 +224,7 @@ class VoiceTranscriber:
                     log_prob_threshold=-1.0,
                     compression_ratio_threshold=2.4,
                 )
+                stage = "inspect_audio"
                 duration = float(getattr(info, "duration", 0))
                 speech_duration = float(getattr(info, "duration_after_vad", duration))
                 if not math.isfinite(duration) or duration > MAX_AUDIO_SECONDS:
@@ -172,6 +232,7 @@ class VoiceTranscriber:
                 if speech_duration < 0.1:
                     raise VoiceError("Не расслышал речь. Запиши голосовое ещё раз.")
                 parts = []
+                stage = "iterate_segments"
                 for segment in segments:
                     text = str(getattr(segment, "text", "")).strip()
                     if not text:
@@ -194,7 +255,8 @@ class VoiceTranscriber:
                 return self._clean_text(" ".join(parts))
             except VoiceError:
                 raise
-            except Exception:
+            except Exception as exc:
+                _log_failure(stage, exc)
                 raise VoiceError("Не удалось распознать голосовое. Повтори запись или напиши текстом.") from None
 
     @staticmethod

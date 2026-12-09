@@ -1,12 +1,13 @@
 import tempfile
 import types
 import unittest
+import importlib.util
 from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 
-from personal.voice import MAX_AUDIO_BYTES, VoiceError, VoiceTranscriber
+from personal.voice import MAX_AUDIO_BYTES, VoiceError, VoiceTranscriber, decoder_selftest
 
 
 class VoiceTests(unittest.IsolatedAsyncioTestCase):
@@ -60,9 +61,13 @@ class VoiceTests(unittest.IsolatedAsyncioTestCase):
             return object()
 
         voice = VoiceTranscriber(self.client, str(self.model_path))
-        with patch.dict("sys.modules", {"faster_whisper": types.SimpleNamespace(WhisperModel=create)}):
+        with patch.dict("sys.modules", {"faster_whisper": types.SimpleNamespace(WhisperModel=create)}), patch(
+            "personal.voice.decoder_selftest",
+            return_value={"status": "ready", "av_version": "test", "decoded_samples": 1600, "sample_rate": 16000},
+        ) as smoke:
             self.assertEqual((await voice.warmup())["status"], "ready")
             await voice.warmup()
+            smoke.assert_called_once()
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][1]["device"], "cpu")
         self.assertEqual(calls[0][1]["compute_type"], "int8")
@@ -116,6 +121,40 @@ class VoiceTests(unittest.IsolatedAsyncioTestCase):
             self.response = response
             with self.assertRaises(VoiceError):
                 await voice.transcribe(b"audio")
+
+    async def test_failed_real_decoder_gate_prevents_ready_status(self):
+        voice = VoiceTranscriber(self.client, str(self.model_path))
+        with patch("personal.voice.decoder_selftest", side_effect=VoiceError("decoder failed")):
+            with self.assertRaises(VoiceError):
+                await voice.warmup()
+        self.assertIsNone(voice._model)
+
+    async def test_runtime_diagnostics_do_not_log_exception_text_or_audio(self):
+        voice = self.local()
+        secret_text = "private-transcript-and-secret-token"
+
+        def fail(*args, **kwargs):
+            raise TypeError(secret_text)
+
+        voice._model.transcribe = fail
+        with self.assertLogs("personal.voice", level="ERROR") as logs:
+            with self.assertRaises(VoiceError):
+                await voice.transcribe(b"private-audio-payload")
+        output = "\n".join(logs.output)
+        self.assertIn("stage=transcribe", output)
+        self.assertIn("exception=TypeError", output)
+        self.assertNotIn(secret_text, output)
+        self.assertNotIn("private-audio-payload", output)
+
+
+class RealDecoderRegressionTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("faster_whisper") and importlib.util.find_spec("av"),
+                         "Real runtime dependencies are exercised by mandatory startup decoder_selftest")
+    def test_installed_faster_whisper_can_decode_real_synthetic_wav(self):
+        result = decoder_selftest()
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["decoded_samples"], 1600)
+        self.assertEqual(result["sample_rate"], 16000)
 
 
 if __name__ == "__main__":

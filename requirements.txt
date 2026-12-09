@@ -1,2 +1,4 @@
 httpx==0.28.1
 faster-whisper==1.2.1
+# PyAV 19 removed metadata_errors used by faster-whisper 1.2.1.
+av==18.1.1
