@@ -79,6 +79,42 @@ class LiveTests(unittest.TestCase):
         self.assertTrue(r.propose("new-delegation", 1300))
 
 
+    def test_natural_pause_preserves_request(self):
+        r = Review()
+        r.transcript({"delta": "Слушай, можешь написать Илье Рощину", "start_ms": 0, "end_ms": 1000})
+        r.transcript({"delta": "что буду в семь", "start_ms": 3900, "end_ms": 4500})
+        self.assertEqual(r.text, "Слушай, можешь написать Илье Рощину что буду в семь")
+
+    def test_new_request_is_not_joined_after_pause(self):
+        r = Review()
+        r.transcript({"delta": "Найди номер отеля", "start_ms": 0, "end_ms": 500})
+        r.transcript({"delta": "Запиши задачу", "start_ms": 3000, "end_ms": 3500})
+        self.assertEqual(r.text, "Запиши задачу")
+
+    def test_assistant_reply_marks_new_turn(self):
+        r = Review()
+        r.transcript({"delta": "Найди номер отеля", "start_ms": 0, "end_ms": 500})
+        r.assistant_transcript({"delta": "В каком городе?", "start_ms": 600, "end_ms": 1500})
+        r.transcript({"delta": "В Москве", "start_ms": 1600, "end_ms": 1900})
+        self.assertEqual(r.text, "В Москве")
+
+
+class NaturalRequestsTests(unittest.TestCase):
+    def test_conversational_prefixes_only(self):
+        from personal.live_requests import natural_request
+        self.assertEqual(natural_request("Слушай, можешь, пожалуйста, отправить Илье Рощину: «Да, буду!»"),
+                         "Отправь Илье Рощину: «Да, буду!»")
+        self.assertEqual(natural_request("Мне нужно, чтобы ты нашла номер отеля"),
+                         "Найди номер отеля")
+        self.assertEqual(natural_request("Давай запишем встречу на завтра в семь"),
+                         "Запиши встречу на завтра в семь")
+        for text in ("Можешь не отправлять сообщение", "Если можешь отправить сообщение",
+                     "Он сказал: «Можешь написать Илье»", "Я хочу написать Илье",
+                     "«Можешь написать Илье?»"):
+            with self.subTest(text=text):
+                self.assertEqual(natural_request(text), text)
+
+
 class ReviewedSendTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         import tempfile
@@ -121,6 +157,18 @@ class ReviewedSendTests(unittest.IsolatedAsyncioTestCase):
         result = await self.turn("Буду в семь")
         self.assertEqual(result.kind, "done")
         self.messenger.send.assert_awaited_once_with("telegram", "business:test:200", "Буду в семь")
+
+    async def test_polite_complete_request_sends_exact_dictation(self):
+        result = await self.turn("Слушай, можешь, пожалуйста, отправить Илье Рощину: «Буду в семь!»")
+        self.assertEqual(result.kind, "done")
+        self.messenger.send.assert_awaited_once_with("telegram", "business:test:200", "Буду в семь!")
+
+    async def test_polite_prefix_in_message_body_is_not_a_command(self):
+        first = await self.turn("Напиши Илье Рощину")
+        self.assertEqual(first.kind, "question")
+        result = await self.turn("Можешь приехать в семь?")
+        self.assertEqual(result.kind, "done")
+        self.messenger.send.assert_awaited_once_with("telegram", "business:test:200", "Можешь приехать в семь?")
 
     async def test_unknown_recipient_is_reported_not_repeated(self):
         result = await self.turn("Напиши Ивану Петрову: «Привет»")

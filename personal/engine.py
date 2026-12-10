@@ -17,6 +17,7 @@ import httpx
 from .connectors import ConnectorError
 from .recipients import address_context, alias_candidates, mentioned_recipients, normalize, without_recipient
 from .web_tools import WebTools
+from .live_requests import natural_request
 
 MOSCOW = ZoneInfo("Europe/Moscow")
 LOG = logging.getLogger("personal.engine")
@@ -660,9 +661,17 @@ class Engine:
                 if prior.get("status") == "finished":
                     return Outcome(**prior["outcome"])
                 return Outcome("error", "Предыдущее выполнение прервано. Проверь историю; автоматически повторять действие не буду.")
+            # Keep the durable receipt bound to the exact reviewed text.
+            # Do not reinterpret a pending message's dictated body as a new
+            # command just because it starts with "можешь" or "давай".
+            existing_pending = self.store.get_state(clarification_key)
+            active_send = (isinstance(existing_pending, dict)
+                           and existing_pending.get("kind") == "send_message"
+                           and existing_pending.get("expires", 0) > time.time())
+            if reviewed_live and not active_send:
+                text = natural_request(text)
             direct = instruction_text(text)
             cancel_request = re.fullmatch(r"\s*(?:(?:нет[, ]+)?(?:не надо|не нужно|не стоит)(?:\s+(?:писать|отправлять|передавать|сообщать|этого))?|отмена|отмени поручение|забудь|стоп|хватит)(?:[.!])?\s*", direct, re.I)
-            existing_pending = self.store.get_state(clarification_key)
             if cancel_request or existing_pending and existing_pending.get("kind") == "send_message" and SEND_CANCEL.search(direct):
                 self.store.set_state(clarification_key, None)
                 self.store.set_state(deletion_key, None)

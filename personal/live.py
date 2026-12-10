@@ -14,11 +14,13 @@ import json
 import logging
 import math
 import os
+import re
 import time
 import uuid
 
 import aiohttp
 from aiohttp import web
+from .live_requests import starts_request
 
 LOG = logging.getLogger("personal.live")
 MODEL = "gpt-live-1.1"
@@ -48,7 +50,14 @@ INSTRUCTIONS = (
     "уточнение, произнеси его один раз и выслушай ответ. Следующую реплику, включая короткое "
     "«да» или «нет», передай как продолжение текущего поручения; не спрашивай снова уже "
     "известные данные. Если данных достаточно, не задавай дополнительные вопросы. "
-    "После результата или ошибки коротко сообщи итог и прекрати уточнять это поручение."
+    "После результата или ошибки коротко сообщи итог и прекрати уточнять это поручение. "
+    "Понимай разговорный русский: «слушай, можешь написать», «давай посмотрим», "
+    "«мне нужно, чтобы ты нашла» — нормальные способы попросить о действии. "
+    "Не требуй специальных команд. Дай Егору договорить даже при паузе в несколько секунд. "
+    "Не перефразируй имена, числа, даты или диктуемый текст по догадке. "
+    "При конкретном запросе к сервису делегируй его исполнителю, а не задавай собственную "
+    "серию вопросов до делегации. Уточняй только действительно недостающую деталь."
+
 )
 
 
@@ -132,6 +141,8 @@ class Review:
     def __init__(self):
         self.text = ""
         self.last_end = None
+        self.assistant_end = None
+        self.assistant_text = ""
         self.consumed_until = None
         self.pending = None
         self.seen = set()
@@ -150,12 +161,39 @@ class Review:
         if (self.consumed_until is not None and type(end) in (int, float)
                 and end <= self.consumed_until):
             return False
-        if (type(begin) in (int, float) and self.last_end is not None
-                and begin > self.last_end + 1800 and not self.pending):
+        gap = (begin - self.last_end if type(begin) in (int, float)
+               and math.isfinite(begin) and self.last_end is not None else 0)
+        # A long natural pause may separate a name and a message. Keep the
+        # exact spoken fragments, but don't join a new unrelated request.
+        heard_reply = (self.assistant_end is not None and self.last_end is not None
+                       and self.assistant_end > self.last_end
+                       and type(begin) in (int, float) and begin >= self.assistant_end
+                       and len(re.sub(r"\W", "", self.assistant_text)) >= 8)
+        continuing_request = (gap <= 5000 and starts_request(self.text)
+                              and not starts_request(fragment) and not heard_reply)
+        if not self.pending and (heard_reply or gap > 1800 and not continuing_request):
             self.text = ""
-        self.last_end = end if type(end) in (int, float) and math.isfinite(end) else self.last_end
+        elif (gap >= 350 and self.text and self.text[-1].isalnum()
+              and fragment[0].isalnum()):
+            self.text += " "
+        if type(end) in (int, float) and math.isfinite(end):
+            self.last_end = max(self.last_end, end) if self.last_end is not None else end
         self.text = (self.text + fragment)[-MAX_COMMAND:]
         return True
+
+    def assistant_transcript(self, event):
+        """Track conversational boundaries, never use model words as commands."""
+        fragment = event.get("delta")
+        begin, end = event.get("start_ms"), event.get("end_ms")
+        if (not isinstance(fragment, str) or type(end) not in (int, float)
+                or not math.isfinite(end)):
+            return
+        if self.assistant_end is not None and type(begin) in (int, float) and (
+                begin > self.assistant_end + 1000
+                or self.last_end is not None and self.assistant_end <= self.last_end <= begin):
+            self.assistant_text = ""
+        self.assistant_text = (self.assistant_text + fragment)[-1000:]
+        self.assistant_end = max(self.assistant_end, end) if self.assistant_end is not None else end
 
     def propose(self, identifier, offset_ms=None):
         if not isinstance(identifier, str) or not 1 <= len(identifier) <= 200:
@@ -453,6 +491,7 @@ class LiveVoice:
                             await browser.send_json({"type": "draft", "token": review.pending["token"],
                                                      "text": review.text})
                 elif kind == "session.output_transcript.delta":
+                    review.assistant_transcript(event)
                     fragment = event.get("delta")
                     if isinstance(fragment, str) and fragment.strip():
                         activity = time.monotonic()
