@@ -87,3 +87,67 @@ def starts_request(text: str) -> bool:
     value = natural_request(text).lstrip()
     word = _WORD.match(value)
     return bool(word and word.group().casefold().replace("ё", "е") in _ACTIONS)
+
+
+# Spoken headers are metadata, not message content. These patterns operate
+# only on the part before an explicit dictation boundary.
+_SEND_START = re.compile(r"^(?:напиши|напишите|отправь|отправьте|передай|сообщи|ответь|пошли|отошли)\b\s*", re.I)
+_TELEGRAM = r"telegram|телеграм(?:е|ме|м)?|телеграмм"
+_MAX = r"max|макс(?:е)?"
+_PLATFORM = re.compile(r"\b(?:в|через|по)\s+(?:мессенджер[еу]?\s+)?(" + _TELEGRAM + "|" + _MAX + r")\b", re.I)
+_HEADER_WORDS = re.compile(r"^(?:(?:пожалуйста|мне|сообщение|сообщеньице|текст|личное\s+сообщение|в\s+чат|чату|контакту|контакт|для|кому)\b[\s,:—–]*)+", re.I)
+_HEADER_END = re.compile(r"(?:\s+(?:сообщение|сообщеньице|текст|пожалуйста))+$", re.I)
+_BOUNDARY = re.compile(r"[,:\u2014\u2013]\s*|\b(?:что|со\s+словами|с\s+текстом|следующее)\b\s*|(?=[«“\"])", re.I)
+
+
+def _send_header(value):
+    platforms = {_PLATFORM_KIND(m.group(1)) for m in _PLATFORM.finditer(value)}
+    if len(platforms) > 1:
+        return None
+    cleaned = _PLATFORM.sub(" ", value).strip(" \t,:\u2014\u2013")
+    cleaned = _HEADER_WORDS.sub("", cleaned).strip(" \t,:\u2014\u2013")
+    cleaned = _HEADER_END.sub("", cleaned).strip(" \t,:\u2014\u2013")
+    cleaned = _HEADER_WORDS.sub("", cleaned).strip(" \t,:\u2014\u2013")
+    # Do not let a quoted name, a discussion about somebody, or punctuation
+    # from a second clause become an inferred destination.
+    if (not cleaned or len(cleaned) > 240 or re.search(r"[,:\u2014\u2013«»“”\";!?]", cleaned)
+            or re.search(r"\b(?:про|об|о|от|если|когда|или|либо|затем|потом)\b", cleaned, re.I)):
+        return None
+    return cleaned, next(iter(platforms), None)
+
+
+def _PLATFORM_KIND(value):
+    return "max" if value.casefold() in {"max", "макс", "максе"} else "telegram"
+
+
+def reviewed_send_parts(text):
+    """Extract an explicitly dictated address/body without guessing names.
+
+    A colon after the messenger, e.g. 'в Телеграме: Рощин, привет',
+    is a header separator, not the beginning of the message. The caller
+    resolves the resulting reference against authorised connector targets.
+    """
+    value = natural_request(text).strip()
+    start = _SEND_START.match(value)
+    if not start:
+        return None
+    tail = value[start.end():].strip()
+    for mark in _BOUNDARY.finditer(tail):
+        header = _send_header(tail[:mark.start()])
+        if not header:
+            continue
+        body = tail[mark.end():].strip()
+        body = re.sub(r"^(?:что|со\s+словами|с\s+текстом|следующее)\b[\s,:]*", "", body, count=1, flags=re.I)
+        # A spoken pause can precede the messenger or the word 'сообщение';
+        # in that case continue scanning for the actual dictation boundary.
+        if _PLATFORM.match(body) or re.match(r"^(?:сообщение|текст)\s*[,:\u2014\u2013]", body, re.I):
+            continue
+        quote = re.fullmatch(r"«([^»]*)»|“([^”]*)”|\"([^\"]*)\"", body, re.S)
+        if quote:
+            body = next(part for part in quote.groups() if part is not None).strip()
+        if body:
+            return {"reference": header[0], "platform": header[1], "body": body}
+    header = _send_header(tail.rstrip("."))
+    if header:
+        return {"reference": header[0], "platform": header[1], "body": None}
+    return None

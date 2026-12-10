@@ -108,7 +108,14 @@
     } else if (data.type === "draft") {
       const isNew = token !== data.token;
       if (isNew) { token = data.token; edited = false; }
-      if (!edited) $("live-command").value = data.text || "";
+      if (!edited) {
+        $("live-command").value = data.text || "";
+        const preview = data.preview;
+        const el = $("live-send-preview");
+        el.hidden = !preview;
+        el.textContent = preview ? "Кому: " + preview.recipient + " · " +
+          (preview.platform === "telegram" ? "Telegram" : "MAX") + "\nТекст: " + preview.body : "";
+      }
       $("live-review").hidden = false;
       if (isNew) status("Проверь текст поручения и нажми «Выполнить».");
     } else if (data.type === "working") {
@@ -205,7 +212,7 @@
   $("live-stop").addEventListener("click", () => stop());
   $("live-confirm").addEventListener("click", () => command("confirm"));
   $("live-cancel").addEventListener("click", () => command("cancel"));
-  $("live-command").addEventListener("input", () => { edited = true; });
+  $("live-command").addEventListener("input", () => { edited = true; $("live-send-preview").hidden = true; });
   document.addEventListener("visibilitychange", () => { if (document.hidden && current) stop("Разговор завершён: приложение свёрнуто."); });
   window.addEventListener("pagehide", () => { if (current) stop(); });
   window.JumaLive = {configure};

@@ -170,6 +170,41 @@ class ReviewedSendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.kind, "done")
         self.messenger.send.assert_awaited_once_with("telegram", "business:test:200", "Можешь приехать в семь?")
 
+    async def test_surname_and_platform_in_natural_word_order(self):
+        for phrase in (
+            "Отправь сообщение в Телеграме: Рощин, завтра тренировка в шесть",
+            "Отправь Рощину в Телеграме сообщение, что завтра тренировка в шесть",
+            "Напиши Рощину: завтра тренировка в шесть",
+            "Отправь сообщение в телеграмме Рощину: завтра тренировка в шесть",
+        ):
+            with self.subTest(phrase=phrase):
+                self.messenger.reset_mock()
+                preview = self.engine.reviewed_send_preview(phrase, conversation=self.scope)
+                self.assertEqual(preview, {"recipient": "Илья Рощин", "platform": "telegram",
+                                           "body": "завтра тренировка в шесть"})
+                result = await self.turn(phrase)
+                self.assertEqual(result.kind, "done")
+                self.messenger.send.assert_awaited_once_with("telegram", "business:test:200", "завтра тренировка в шесть")
+
+    async def test_two_people_with_same_surname_are_not_guessed(self):
+        self.store.bind_target("Алексей Рощин", "telegram", "business:test:201")
+        result = await self.turn("Отправь сообщение в Телеграме: Рощин, завтра тренировка")
+        self.assertEqual(result.kind, "question")
+        self.assertIn("Илья Рощин", result.text)
+        self.assertIn("Алексей Рощин", result.text)
+        self.messenger.send.assert_not_awaited()
+        result = await self.turn("Илья Рощин")
+        self.assertEqual(result.kind, "done")
+        self.messenger.send.assert_awaited_once_with("telegram", "business:test:200", "завтра тренировка")
+
+    async def test_surname_without_body_only_asks_for_body(self):
+        result = await self.turn("Отправь сообщение Рощину в Telegram")
+        self.assertEqual(result.kind, "question")
+        self.assertIn("Что передать", result.text)
+        result = await self.turn("Буду через час")
+        self.assertEqual(result.kind, "done")
+        self.messenger.send.assert_awaited_once_with("telegram", "business:test:200", "Буду через час")
+
     async def test_unknown_recipient_is_reported_not_repeated(self):
         result = await self.turn("Напиши Ивану Петрову: «Привет»")
         self.assertEqual(result.kind, "error")

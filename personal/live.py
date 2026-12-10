@@ -56,7 +56,11 @@ INSTRUCTIONS = (
     "Не требуй специальных команд. Дай Егору договорить даже при паузе в несколько секунд. "
     "Не перефразируй имена, числа, даты или диктуемый текст по догадке. "
     "При конкретном запросе к сервису делегируй его исполнителю, а не задавай собственную "
-    "серию вопросов до делегации. Уточняй только действительно недостающую деталь."
+    "серию вопросов до делегации. Уточняй только действительно недостающую деталь. "
+    "Когда назван получатель по фамилии и сообщение, передай их исполнителю сразу. "
+    "Не требуй точное название чата заранее: исполнитель сам проверяет доступные совпадения. "
+    "Если владелец просит найти что-либо в интернете, делегируй реальный поиск, "
+    "а не отвечай из памяти. Найденные ссылки показываются на экране."
 
 )
 
@@ -393,6 +397,17 @@ class LiveVoice:
         async def commentary(identifier, message):
             await context(identifier, message, spoken=True)
 
+        async def emit_draft(item):
+            payload = {"type": "draft", "token": item["token"], "text": review.text}
+            try:
+                preview = self.gateway.bot.engine.reviewed_send_preview(
+                    review.text, conversation="web:" + conversation)
+                if preview:
+                    payload["preview"] = preview
+            except Exception:
+                LOG.debug("live_preview_unavailable")
+            await browser.send_json(payload)
+
         async def complete(item, text):
             nonlocal working, activity
             try:
@@ -488,8 +503,7 @@ class LiveVoice:
                             activity = time.monotonic()
                         await browser.send_json({"type": "caption", "role": "user", "text": fragment[:2000]})
                         if review.pending and review.text.strip():
-                            await browser.send_json({"type": "draft", "token": review.pending["token"],
-                                                     "text": review.text})
+                            await emit_draft(review.pending)
                 elif kind == "session.output_transcript.delta":
                     review.assistant_transcript(event)
                     fragment = event.get("delta")
@@ -513,7 +527,7 @@ class LiveVoice:
                     if item:
                         await context(identifier, "Поручение передано на проверку владельцем. Не переспрашивай; молча дождись результата.")
                         if review.text.strip():
-                            await browser.send_json({"type": "draft", "token": item["token"], "text": review.text})
+                            await emit_draft(item)
                     elif isinstance(identifier, str) and identifier in review.seen:
                         await context(identifier, "Повторная делегация не запущена; дождись новой реплики владельца.")
                 elif kind == "session.closed":

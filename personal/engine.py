@@ -17,7 +17,7 @@ import httpx
 from .connectors import ConnectorError
 from .recipients import address_context, alias_candidates, mentioned_recipients, normalize, without_recipient
 from .web_tools import WebTools
-from .live_requests import natural_request
+from .live_requests import natural_request, reviewed_send_parts
 
 MOSCOW = ZoneInfo("Europe/Moscow")
 LOG = logging.getLogger("personal.engine")
@@ -555,6 +555,36 @@ class Engine:
         context = self._new_send_clarification(text)
         if not context:
             return None
+        parts = reviewed_send_parts(text)
+        if parts:
+            platform = parts["platform"] or context["platform"]
+            targets = self._send_targets()
+            if platform:
+                targets = [t for t in targets if t["platform"] == platform]
+            reference = parts["reference"]
+            exact = alias_candidates(reference, targets)
+            partial = (self._partial_recipient_candidates(reference, targets)
+                       if self._single_name_query(reference) else [])
+            matches = list({(t["platform"], str(t["chat_id"])): t
+                            for t in exact + partial}.values())
+            if matches:
+                # The owner already reviews the recognised request. Resolve
+                # once against real targets rather than ask them to dictate
+                # a full name again. Never choose between matching people.
+                target = matches[0] if len(matches) == 1 else None
+                context.update(platform=platform, body=parts["body"],
+                               candidates=[self._target_ref(t) for t in matches[:5]],
+                               recipient=self._target_ref(target) if target else None,
+                               recipient_confirmed=target is not None,
+                               waiting_for="body" if target else "recipient")
+                return context
+            if parts["body"]:
+                # An exact, explicitly separated unknown recipient cannot
+                # be solved by repeatedly asking for the same name.
+                context.update(platform=platform, body=parts["body"],
+                               recipient=None, recipient_confirmed=False,
+                               candidates=[], missing_alias=reference)
+                return context
         query = self._recipient_query(text)
         if not query or re.search(r"\b(?:про|об|о|от)\s+", query, re.I):
             return None
@@ -601,6 +631,20 @@ class Engine:
             context["missing_alias"] = query
             return context
         return None
+
+    def reviewed_send_preview(self, text, *, conversation):
+        # Only the authenticated live socket calls this read-only helper.
+        # Don't reinterpret an answer to a pending clarification.
+        pending = self.store.get_state(conversation_key("pending_clarification", conversation))
+        if isinstance(pending, dict) and pending.get("expires", 0) > time.time():
+            return None
+        context = self._reviewed_send(natural_request(text))
+        if not context or not context.get("body") or not context.get("recipient_confirmed"):
+            return None
+        target = self._current_target(context.get("recipient"))
+        if not target:
+            return None
+        return {"recipient": target["alias"], "platform": target["platform"], "body": context["body"]}
 
     def _reviewed_question(self, context, question, *, conversation, previous=None):
         key = conversation_key("pending_clarification", conversation)
