@@ -814,7 +814,7 @@ class WebAssistant:
             now = time.time()
             job = {"id": turn_id, "turn_id": turn_id, "conversation": conversation, "status": "running",
                    "phase": "transcribing" if kind == "voice" else "processing",
-                   "transcript": payload if kind == "text" else "", "outcome": None,
+                   "transcript": payload if kind in {"text", "live_text"} else "", "outcome": None,
                    "created_at": now, "updated_at": now, "receipt": receipt_args}
             self._record_job(job)  # Durable acknowledgement always precedes work.
             self._pending_id = turn_id
@@ -885,6 +885,9 @@ class WebAssistant:
             scope = f"web:{job['conversation']}"
             if kind == "confirmation":
                 result = await self.bot.engine.confirm_delete(payload, conversation=scope)
+            elif kind == "live_text":
+                # Only the authenticated live review bridge selects this kind.
+                result = await self.bot.engine.run(f"{scope}:{turn_id}", payload, conversation=scope, reviewed_live=True)
             else:
                 result = await self.bot.engine.run(f"{scope}:{turn_id}", payload, conversation=scope)
             outcome = self._outcome(result)

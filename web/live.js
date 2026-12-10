@@ -106,15 +106,19 @@
       field.textContent = (field.textContent + data.text).slice(-1800);
       s.lastRole = data.role;
     } else if (data.type === "draft") {
-      if (token !== data.token) { token = data.token; edited = false; }
+      const isNew = token !== data.token;
+      if (isNew) { token = data.token; edited = false; }
       if (!edited) $("live-command").value = data.text || "";
       $("live-review").hidden = false;
-      status("Проверь текст поручения и нажми «Выполнить».");
+      if (isNew) status("Проверь текст поручения и нажми «Выполнить».");
     } else if (data.type === "working") {
       token = ""; $("live-review").hidden = true; status("Выполняю поручение…");
     } else if (data.type === "result") {
       token = ""; $("live-review").hidden = true;
-      resultCard(data.outcome || {}); status("На связи. Можно продолжать.");
+      resultCard(data.outcome || {});
+      status(data.outcome && data.outcome.kind === "question" ? "Ответь только на уточнение, не повторяй всё поручение." : "На связи. Можно продолжать.");
+    } else if (data.type === "notice") {
+      status(data.message || "Результат доступен на экране.");
     } else if (data.type === "error" || data.type === "ending") {
       stop(data.message || "Соединение завершено.");
     }

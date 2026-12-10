@@ -541,7 +541,105 @@ class Engine:
         current.update(body=body, recipient=self._target_ref(target), recipient_confirmed=True)
         return current, None
 
-    async def run(self, update_id: int | str, text: str, *, conversation: str = "telegram") -> Outcome:
+    def _reviewed_send(self, text):
+        """Fast path only for owner-reviewed, simple and explicit dictation.
+
+        Reuse the existing identity resolver. A model never chooses the
+        destination or rewrites the literal body on this path. More complex
+        language still goes through the normal guarded planner.
+        """
+        direct = instruction_text(text).strip()
+        if not re.match(r"^(?:пожалуйста[, ]+)?(?:напиши|напишите|отправь|отправьте|передай|сообщи|ответь|пошли|отошли)\b", direct, re.I):
+            return None
+        context = self._new_send_clarification(text)
+        if not context:
+            return None
+        query = self._recipient_query(text)
+        if not query or re.search(r"\b(?:про|об|о|от)\s+", query, re.I):
+            return None
+        explicit_body = bool(re.search(r"[:«“\"]|\b(?:что|со\s+словами|с\s+текстом)\b", text, re.I))
+        targets = self._send_targets()
+        if context["platform"]:
+            targets = [t for t in targets if t["platform"] == context["platform"]]
+        exact = alias_candidates(query, targets)
+        target = self._current_target(context.get("recipient"))
+        # Require a full address match for a direct, deterministic send.
+        # A first name may still need the account's existing disambiguation.
+        if (target and len(exact) == 1 and
+                self._target_ref(exact[0]) == self._target_ref(target)):
+            if self._single_name_query(query) and target["platform"] == "telegram":
+                partial = self._partial_recipient_candidates(query, [t for t in targets if t["platform"] == "telegram"])
+                distinct = {(t["platform"], str(t["chat_id"])): t for t in exact + partial}
+                if len(distinct) > 1:
+                    context.update(recipient=None, recipient_confirmed=False, waiting_for="recipient",
+                                   candidates=[self._target_ref(t) for t in list(distinct.values())[:5]])
+                    return context
+                if self._account_selected() and context["waiting_for"] == "recipient_confirmation":
+                    return context
+            if context["body"] and explicit_body:
+                context["recipient_confirmed"] = True
+                return context
+            if not context["body"] and not explicit_body:
+                context.update(recipient_confirmed=True, waiting_for="body")
+                return context
+            return None
+        if not target and not context["candidates"] and self._single_name_query(query):
+            suggestions = self._partial_recipient_candidates(query, targets)
+            if suggestions:
+                context["candidates"] = [self._target_ref(t) for t in suggestions[:5]]
+                if len(suggestions) == 1:
+                    context.update(recipient=self._target_ref(suggestions[0]),
+                                   recipient_confirmed=False, waiting_for="recipient_confirmation")
+                return context
+        if context.get("candidates") and explicit_body:
+            return context
+        # An explicitly separated body with an unknown named recipient is a
+        # connection/discovery problem, not an invitation to ask for the name
+        # again. Keep the more ambiguous, unseparated dictations on the planner.
+        if explicit_body and context["body"] and not target and not context["candidates"]:
+            context["missing_alias"] = query
+            return context
+        return None
+
+    def _reviewed_question(self, context, question, *, conversation, previous=None):
+        key = conversation_key("pending_clarification", conversation)
+        repeats = 0
+        if isinstance(previous, dict) and previous.get("last_live_question") == question:
+            repeats = int(previous.get("live_question_repeats", 0)) + 1
+        if repeats >= 2:
+            self.store.set_state(key, None)
+            return self._finish(Outcome("error",
+                "Не удалось уточнить поручение. Ничего не отправлено. Начни новое поручение с точного имени или названия чата и текста сообщения."),
+                conversation=conversation)
+        context.update(last_live_question=question, live_question_repeats=repeats)
+        self.store.set_state(key, context)
+        if repeats == 1:
+            if context.get("waiting_for") == "body":
+                question = "Адресат уже выбран. Продиктуй только сам текст сообщения."
+            elif context.get("waiting_for") == "recipient_confirmation":
+                question = "Нужно только подтвердить названного получателя: да или нет."
+            else:
+                question = "Нужен точный получатель из доступных чатов. Назови его или отмени поручение."
+        return self._finish(Outcome("question", question), conversation=conversation)
+
+    async def _send_reviewed(self, update_id, context, *, conversation):
+        target = self._current_target(context.get("recipient"))
+        if not target or context.get("recipient_confirmed") is not True or not context.get("body"):
+            return self._reviewed_question(context, self._send_question(context), conversation=conversation)
+        try:
+            result = await self._execute(update_id, "", "send_message",
+                {"alias": target["alias"], "platform": target["platform"], "text": context["body"]},
+                {}, {}, conversation=conversation, send_context=context)
+        except ConnectorError as exc:
+            detail = str(exc)
+            if getattr(exc, "uncertain", False):
+                detail += " Результат не подтверждён; автоматически повторять не буду."
+            return self._finish(Outcome("error", detail), conversation=conversation)
+        label = "Telegram" if result["platform"] == "telegram" else "MAX"
+        return self._finish(Outcome("done",
+            f"Отправила в чат «{result['recipient_alias']}» в {label}.", 1), conversation=conversation)
+
+    async def run(self, update_id: int | str, text: str, *, conversation: str = "telegram", reviewed_live=False) -> Outcome:
         # A duplicated update must never be replanned into different side effects.
         # The durable receipt also covers a process restart after a successful tool.
         if not valid_command(update_id, conversation):
@@ -577,9 +675,12 @@ class Engine:
                 if pending.get("kind") == "send_message":
                     send_context, question = self._resume_send_clarification(pending, text)
                     if send_context and question:
-                        self.store.set_state(clarification_key, send_context)
                         self.store.save_message("user", text[:12000], conversation=conversation)
-                        outcome = self._finish(Outcome("question", question), conversation=conversation)
+                        if reviewed_live:
+                            outcome = self._reviewed_question(send_context, question, conversation=conversation, previous=pending)
+                        else:
+                            self.store.set_state(clarification_key, send_context)
+                            outcome = self._finish(Outcome("question", question), conversation=conversation)
                         self.store.set_state(state_key, {"status": "finished", "input_hash": digest, "outcome": asdict(outcome)})
                         return outcome
                     if send_context:
@@ -591,7 +692,20 @@ class Engine:
             self.store.set_state(clarification_key, None)
             self.store.set_state(state_key, {"status": "running", "input_hash": digest})
             try:
-                outcome = await self._run(update_id, text, effective, conversation=conversation, lock_wait_ms=lock_wait_ms, send_context=send_context)
+                reviewed_context = (send_context or self._reviewed_send(text)) if reviewed_live else None
+                if reviewed_context:
+                    self.store.save_message("user", text[:12000], conversation=conversation)
+                    if reviewed_context.get("missing_alias"):
+                        platform = reviewed_context.get("platform") or "telegram"
+                        outcome = self._finish(Outcome("error",
+                            self._recipient_missing(reviewed_context["missing_alias"], platform)), conversation=conversation)
+                    elif reviewed_context.get("recipient_confirmed") and reviewed_context.get("body"):
+                        outcome = await self._send_reviewed(update_id, reviewed_context, conversation=conversation)
+                    else:
+                        outcome = self._reviewed_question(reviewed_context, self._send_question(reviewed_context), conversation=conversation)
+                    LOG.info("live_reviewed_send outcome=%s", outcome.kind)
+                else:
+                    outcome = await self._run(update_id, text, effective, conversation=conversation, lock_wait_ms=lock_wait_ms, send_context=send_context)
             except Exception:
                 self.store.set_state(state_key, {"status": "unknown", "input_hash": digest})
                 return self._finish(Outcome("error", "Выполнение прервано. Часть действий могла выполниться; проверь историю перед повтором."), conversation=conversation)
