@@ -200,6 +200,65 @@ class BirthdayServiceTests(unittest.IsolatedAsyncioTestCase):
         self.payload = "An HTML login page"
         self.assertEqual((await self.service.probe())["status"], "unavailable")
 
+    async def test_roster_uses_verified_full_names_and_removes_all_comments(self):
+        self.rows.append({"name": "Петрова Мария", "birthdate": "2013-04-05", "hall": "Зал A"})
+        note = self.note("Участники поездки:\n1. Семёнов Фёдор (полная оплата)\n2. Петрова Мария (предоплата)\nПримечание об оплате")
+        result = await self.service.format_note_roster(note["id"], note["revision"], "roster")
+        self.assertEqual(result["note"]["body"],
+            "1. Семенов Федор Иванович — 29.02.2012\n2. Петрова Мария — 05.04.2013")
+        self.assertEqual(result["note"]["id"], note["id"])
+        self.assertEqual(result["note"]["title"], note["title"])
+        self.assertEqual(result["summary"], {"total": 2, "matched": 2, "missing_patronymic": 1,
+                                             "missing": 0, "ambiguous": 0, "invalid": 0})
+        self.assertEqual(len(self.store.find_notes()), 1)
+
+    async def test_roster_refreshes_source_and_clears_previous_annotation_metadata(self):
+        enriched = await self.enrich(self.note())
+        note = enriched["note"]
+        result = await self.service.format_note_roster(note["id"], note["revision"], "roster")
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(result["summary"]["missing_patronymic"], 0)
+        self.assertEqual(self.store.get_state(f"birthdays:note:{note['id']}"), [])
+        self.assertNotIn("оплата", result["note"]["body"])
+        self.assertEqual(result["note"]["body"].count("29.02.2012"), 1)
+        refreshed = await self.enrich(result["note"], "after-roster")
+        self.assertEqual(refreshed["note"]["body"], result["note"]["body"])
+        self.assertEqual(refreshed["summary"]["existing"], 1)
+
+    async def test_roster_same_action_replays_without_second_read(self):
+        note = self.note()
+        first = await self.service.format_note_roster(note["id"], note["revision"], "roster")
+        second = await self.service.format_note_roster(note["id"], note["revision"], "roster")
+        self.assertEqual(first, second)
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_roster_all_or_nothing_for_missing_ambiguous_invalid(self):
+        for index, row in enumerate((None,
+                {"name": "Петрова Мария", "birthdate": "2011-02-29", "hall": "Зал B"},
+                {"name": "Семенов Федор Петрович", "birthdate": "2013-01-01", "hall": "Зал B"})):
+            self.rows = [{"name": "Федор Семенов Иванович", "birthdate": "2012-02-29", "hall": "Зал A"}]
+            if row:
+                self.rows.append(row)
+            note = self.note("1. Семёнов Фёдор (полная оплата)\n2. Петрова Мария", key=f"source-{index}")
+            with self.assertRaises(ConnectorError):
+                await self.service.format_note_roster(note["id"], note["revision"], f"roster-{index}")
+            self.assertEqual(self.store.get_note(note["id"]), note)
+
+    async def test_roster_does_not_drop_unparseable_numbered_row(self):
+        note = self.note("1. Семёнов Фёдор\n2. ???")
+        with self.assertRaises(ConnectorError):
+            await self.service.format_note_roster(note["id"], note["revision"], "roster")
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.store.get_note(note["id"]), note)
+
+    async def test_roster_concurrent_edit_keeps_new_owner_content(self):
+        note = self.note()
+        self.on_request = lambda: self.store.update_note(note["id"], note["title"],
+            note["body"] + "\nПримечание владельца", note["revision"])
+        with self.assertRaises(NoteConflictError):
+            await self.service.format_note_roster(note["id"], note["revision"], "roster")
+        self.assertTrue(self.store.get_note(note["id"])["body"].endswith("Примечание владельца"))
+
 
 class NoteStoreTests(unittest.TestCase):
     def test_compare_and_set_across_connections_and_metadata_survive_restart(self):
@@ -231,6 +290,7 @@ class NoteEngineTests(unittest.IsolatedAsyncioTestCase):
         self.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(500)))
         self.engine = Engine(self.client, self.store, Mock(), Mock(), "test")
         self.engine.birthdays.enrich_note = AsyncMock(return_value={"note": self.note, "summary": {"matched": 1}})
+        self.engine.birthdays.format_note_roster = AsyncMock(return_value={"note": self.note, "summary": {"matched": 1}})
         self.args = {"note_id": self.note["id"], "expected_revision": self.note["revision"]}
 
     async def asyncTearDown(self):
@@ -280,6 +340,33 @@ class NoteEngineTests(unittest.IsolatedAsyncioTestCase):
                                     args={**self.args, "title": self.note["title"], "body": self.note["body"] + "\n2. Сидоров Петр"})
         self.assertEqual(result["id"], self.note["id"])
         self.assertEqual(len(self.store.find_notes()), 1)
+
+    async def test_roster_tool_requires_explicit_clean_fio_and_dates_request(self):
+        for text in ("Добавь даты рождения в поездку", "Оформи список поездки", "Оставь ФИО в поездке",
+                     "Убери оплату из поездки", "Оставь в поездке ФИО и даты рождения", 
+                     "Не удаляй комментарии. Оставь только ФИО и даты рождения"):
+            with self.assertRaises(ConnectorError):
+                await self.execute(text, tool="format_student_roster", notes={self.note["id"]: self.note})
+        self.engine.birthdays.format_note_roster.assert_not_called()
+
+    async def test_roster_tool_accepts_only_grounded_selected_note(self):
+        with self.assertRaises(ConnectorError):
+            await self.execute("Оставь в поездке только ФИО и даты рождения", tool="format_student_roster")
+        self.engine.birthdays.format_note_roster.assert_not_called()
+        await self.execute("Оставь в поездке только ФИО и даты рождения", tool="format_student_roster",
+                           notes={self.note["id"]: self.note})
+        self.engine.birthdays.format_note_roster.assert_awaited_once()
+
+    async def test_roster_tool_handles_spelled_out_fio_and_cleanup(self):
+        await self.execute("Убери комментарии из поездки, оставь фамилию имя отчество и дату рождения",
+                           tool="format_student_roster", notes={self.note["id"]: self.note})
+        self.engine.birthdays.format_note_roster.assert_awaited_once()
+
+    async def test_roster_quoted_commands_do_not_grant_cleanup_permission(self):
+        with self.assertRaises(ConnectorError):
+            await self.execute('Прочитай: "Оставь только ФИО и даты рождения"', tool="format_student_roster",
+                               notes={self.note["id"]: self.note})
+        self.engine.birthdays.format_note_roster.assert_not_called()
 
 
 if __name__ == "__main__":

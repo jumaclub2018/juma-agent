@@ -99,6 +99,27 @@ def parse_list(body: str, previous: list[dict] | None = None) -> list[dict]:
     return entries
 
 
+def roster_name(requested: str, source: str) -> tuple[str, bool]:
+    """Use the list's surname/given-name order and only exact source words.
+
+    JUMA stores the complete name in one field, entered in its UI as surname,
+    given name, patronymic. Some imported records put the given name first.
+    The first two words in the owner's roster establish the intended order;
+    any remaining source words are preserved, never generated or expanded.
+    """
+    wanted = name_tokens(requested)[:2]
+    available = source.split()
+    selected = []
+    for token in wanted:
+        position = next((i for i, word in enumerate(available) if name_tokens(word) == (token,)), None)
+        if position is None:
+            raise ConnectorError("Не удалось подтвердить порядок ФИО. Список сохранён без изменений.")
+        selected.append(available.pop(position))
+    if len(selected) != 2:
+        raise ConnectorError("Для списка нужны фамилия и имя каждого участника.")
+    return " ".join(selected + available), bool(available)
+
+
 class StudentBirthdays:
     def __init__(self, client, store, url=None, token=None):
         self.client, self.store = client, store
@@ -244,3 +265,70 @@ class StudentBirthdays:
         except Exception:
             self.store.finish_action(action_key, "unknown", {"error": "Результат обновления нужно проверить."})
             raise ConnectorError("Результат обновления нужно проверить в заметке.", uncertain=True) from None
+
+    async def format_note_roster(self, note_id: str, expected_revision: str, action_key: str) -> dict:
+        """Replace the selected note's body with verified FIO/date rows only.
+
+        This intentionally removes comments/payment information, so callers
+        must have the owner's explicit instruction to make a clean roster.
+        Every row must match uniquely and have a valid date before any write.
+        Missing patronymics are reported rather than invented.
+        """
+        args = {"note_id": note_id, "expected_revision": expected_revision}
+        prior = self.store.start_action(action_key, "format_note_roster", args)
+        if prior["status"] == "succeeded":
+            return prior["result"]
+        if prior["status"] != "new":
+            raise ConnectorError("Это оформление списка уже запускалось. Обнови заметку и проверь результат.",
+                                 uncertain=prior["status"] in {"running", "unknown"})
+        try:
+            note = self.store.get_note(note_id)
+            if note is None:
+                raise NoteNotFoundError("Заметка не найдена.")
+            if note["revision"] != expected_revision:
+                raise NoteConflictError("Заметка уже изменилась. Открой её заново; новые данные сохранены.")
+            previous = self.store.get_state(f"birthdays:note:{note_id}", [])
+            entries = parse_list(note["body"], previous)
+            listed_count = sum(bool(LIST_LINE.fullmatch(line)) for line in note["body"].splitlines())
+            if not entries or len(entries) > MAX_NAMES or len(entries) != listed_count:
+                raise ConnectorError("Не удалось прочитать все строки списка. Нужны фамилия и имя в каждой нумерованной строке; заметка не изменена.")
+            rows = await self.lookup([entry["name"] for entry in entries])
+            summary = {"total": len(entries), "matched": 0, "missing_patronymic": 0,
+                       "missing": 0, "ambiguous": 0, "invalid": 0}
+            formatted, items = [], []
+            for index, entry in enumerate(entries, start=1):
+                candidates = [row for row in rows if name_matches(entry["name"], row["name"])]
+                if not candidates:
+                    summary["missing"] += 1
+                    continue
+                if len(candidates) != 1:
+                    summary["ambiguous"] += 1
+                    continue
+                row = candidates[0]
+                birthdate = verified_date(row["birthdate"])
+                if birthdate is None:
+                    field = "missing" if row["birthdate"] is None or not row["birthdate"].strip() else "invalid"
+                    summary[field] += 1
+                    continue
+                full_name, has_patronymic = roster_name(entry["name"], row["name"])
+                summary["matched"] += 1
+                if not has_patronymic:
+                    summary["missing_patronymic"] += 1
+                formatted.append(f"{index}. {full_name} — {date.fromisoformat(birthdate).strftime('%d.%m.%Y')}")
+                items.append({"name": full_name, "source_name": row["name"], "birthdate": birthdate,
+                              "status": "matched", "has_patronymic": has_patronymic})
+            if summary["matched"] != summary["total"]:
+                raise ConnectorError("Не удалось подтвердить все ФИО и даты: "
+                    f"не хватает данных — {summary['missing']}, неоднозначно — {summary['ambiguous']}, "
+                    f"дату нужно проверить — {summary['invalid']}. Список сохранён без изменений.")
+            updated = self.store.update_note(note_id, note["title"], "\n".join(formatted), expected_revision,
+                                              birthday_metadata=[])
+            result = {"note": updated, "summary": summary, "items": items}
+            self.store.finish_action(action_key, "succeeded", result)
+            return result
+        except (ConnectorError, NoteConflictError, NoteNotFoundError, ValueError) as exc:
+            self.store.finish_action(action_key, "failed", {"error": str(exc)})
+            raise
+        except Exception:
+            self.store.finish_action(action_key, "unknown", {"error": "Результат оформления нужно проверить."})
+            raise ConnectorError("Результат оформления нужно проверить в заметке.", uncertain=True) from None

@@ -610,6 +610,7 @@ async def main():
     from personal.web import WebAssistant
     from personal.google_oauth import GoogleOAuth
     from personal.notes_bootstrap import import_working_note
+    from personal.note_maintenance import maintain_working_note
 
     token = os.environ.get("AGENT_BOT_TOKEN", "")
     owner = int(os.environ.get("ADMIN_ID", "0"))
@@ -644,6 +645,9 @@ async def main():
         imported = await import_working_note(store, engine.birthdays, os.getenv("ASSISTANT_NOTE_IMPORT_JSON", ""))
         if imported["status"] != "not_requested":
             LOG.info("working_note_import %s", json.dumps(imported, ensure_ascii=True))
+        maintained = await maintain_working_note(store, engine.birthdays, os.getenv("ASSISTANT_NOTE_MAINTENANCE_JSON", ""))
+        if maintained["status"] != "not_requested":
+            LOG.info("working_note_maintenance %s", json.dumps(maintained, ensure_ascii=True))
         polling, worker = asyncio.create_task(bot.poll()), asyncio.create_task(bot.worker())
         await bot.stopping.wait()
         HEALTH["ready"] = False
