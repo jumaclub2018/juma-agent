@@ -726,6 +726,96 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         account.start_login.assert_awaited_once()
 
 
+class NoteWebTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = WebTests.asyncSetUp
+    asyncTearDown = WebTests.asyncTearDown
+    login = WebTests.login
+
+    async def test_note_routes_require_owner_origin_and_csrf(self):
+        note = self.store.add_note("Список", "Иванов Семён", "private-note")
+        payload = {"request_id": str(uuid.uuid4()), "expected_revision": note["revision"]}
+        for action in ("birthdays", "update"):
+            path = f"/api/notes/{note['id']}/{action}"
+            response = await self.client.post(path, json=payload, headers={"Origin": ORIGIN})
+            self.assertEqual(response.status, 401)
+            self.assertNotIn("Семён", await response.text())
+        await self.login()
+        for missing in ("Origin", "X-CSRF-Token"):
+            headers = dict(self.auth); del headers[missing]
+            response = await self.client.post(f"/api/notes/{note['id']}/birthdays", json=payload, headers=headers)
+            self.assertEqual(response.status, 403)
+
+    async def test_note_edit_preserves_content_and_replays_identical_request(self):
+        await self.login()
+        note = self.store.add_note("Список", "1. Иванов Семён (оплата)", "note-edit")
+        payload = {"request_id": str(uuid.uuid4()), "expected_revision": note["revision"],
+                   "title": "Список в январе", "body": "1. Иванов Семён (оплата)\n2. Петров Денис"}
+        path = f"/api/notes/{note['id']}/update"
+        first = await self.client.post(path, json=payload, headers=self.auth)
+        self.assertEqual(first.status, 200)
+        saved = await first.json()
+        self.assertEqual(saved["note"]["body"], payload["body"])
+        self.assertNotEqual(saved["note"]["revision"], note["revision"])
+        again = await self.client.post(path, json=payload, headers=self.auth)
+        self.assertEqual(again.status, 200)
+        self.assertEqual(await again.json(), saved)
+        changed_payload = {**payload, "body": "Другая правка"}
+        conflict = await self.client.post(path, json=changed_payload, headers=self.auth)
+        self.assertEqual(conflict.status, 409)
+        self.assertEqual(self.store.get_note(note["id"])["body"], payload["body"])
+
+    async def test_note_edit_stale_revision_rejected_without_overwrite(self):
+        await self.login()
+        note = self.store.add_note("Список", "Исходный текст", "note-revision")
+        self.store.update_note(note["id"], note["title"], "Более новая правка", note["revision"])
+        payload = {"request_id": str(uuid.uuid4()), "expected_revision": note["revision"],
+                   "title": note["title"], "body": "Правка со старого экрана"}
+        response = await self.client.post(f"/api/notes/{note['id']}/update", json=payload, headers=self.auth)
+        self.assertEqual(response.status, 409)
+        self.assertEqual(self.store.get_note(note["id"])["body"], "Более новая правка")
+
+    async def test_note_input_limits_missing_note_and_unknown_fields(self):
+        await self.login()
+        note = self.store.add_note("Список", "Текст", "note-validation")
+        payload = {"request_id": str(uuid.uuid4()), "expected_revision": note["revision"], "title": note["title"], "body": "Текст"}
+        for extra in ({"body": "a" * 16001}, {"title": " "}, {"expected_revision": "old"},
+                      {"request_id": "invalid"}, {"secret": "not-accepted"}):
+            response = await self.client.post(f"/api/notes/{note['id']}/update", json={**payload, **extra}, headers=self.auth)
+            self.assertEqual(response.status, 400)
+        response = await self.client.post("/api/notes/1111111111111111/update", json=payload, headers=self.auth)
+        self.assertEqual(response.status, 404)
+
+    async def test_birthday_update_uses_owner_revision_and_idempotency_key(self):
+        await self.login()
+        note = self.store.add_note("Список", "Иванов Семён", "note-birthday")
+        result = {"note": {**note, "body": "Иванов Семён — 02.03.2015"},
+                  "summary": {"matched": 1, "missing": 0, "ambiguous": 0, "invalid": 0, "total": 1}}
+        self.engine.birthdays = types.SimpleNamespace(status=lambda: {"status": "ready"},
+                                                     enrich_note=AsyncMock(return_value=result))
+        request_id = str(uuid.uuid4())
+        response = await self.client.post(f"/api/notes/{note['id']}/birthdays",
+                                         json={"request_id": request_id, "expected_revision": note["revision"]}, headers=self.auth)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(await response.json(), result)
+        self.engine.birthdays.enrich_note.assert_awaited_once_with(note["id"], note["revision"], "web:note-birthdays:" + request_id)
+        self.bot.api.assert_not_awaited()
+        status = await self.client.get("/api/status", headers=self.auth)
+        self.assertEqual((await status.json())["connections"]["juma_students"]["status"], "ready")
+
+    async def test_birthdays_fail_closed_and_keep_original(self):
+        await self.login()
+        note = self.store.add_note("Список", "Иванов Семён", "note-unavailable")
+        payload = {"request_id": str(uuid.uuid4()), "expected_revision": note["revision"]}
+        path = f"/api/notes/{note['id']}/birthdays"
+        response = await self.client.post(path, json=payload, headers=self.auth)
+        self.assertEqual(response.status, 503)
+        self.engine.birthdays = types.SimpleNamespace(status=lambda: {"status": "unavailable"},
+                                                     enrich_note=AsyncMock(side_effect=ConnectorError("База недоступна.")))
+        response = await self.client.post(path, json=payload, headers=self.auth)
+        self.assertEqual(response.status, 422)
+        self.assertEqual(self.store.get_note(note["id"]), note)
+
+
 class WebConfigurationTests(unittest.TestCase):
     def test_external_http_paths_and_redirect_urls_rejected(self):
         bot = types.SimpleNamespace(owner=OWNER, store=None)
@@ -737,3 +827,4 @@ class WebConfigurationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

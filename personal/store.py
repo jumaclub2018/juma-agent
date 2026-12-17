@@ -35,6 +35,20 @@ def _limit(value: int, maximum: int = 100) -> int:
     return max(0, min(int(value), maximum))
 
 
+class NoteNotFoundError(ValueError):
+    """The owner-visible note no longer exists."""
+
+
+class NoteConflictError(ValueError):
+    """A note changed since it was read; never overwrite the newer version."""
+
+
+def _note(row) -> dict:
+    result = dict(row)
+    result["revision"] = hashlib.sha256(_json([result["title"], result["body"]]).encode()).hexdigest()
+    return result
+
+
 class Store:
     def __init__(self, path: str | Path):
         self.path = str(path)
@@ -220,7 +234,7 @@ class Store:
             row = self._db.execute(
                 "SELECT id,title,body,created_at,updated_at FROM notes WHERE id=?", (note_id,)
             ).fetchone()
-            return dict(row)
+            return _note(row)
 
     def find_notes(self, query: str = "") -> list[dict]:
         escaped = str(query).strip().casefold().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -230,7 +244,48 @@ class Store:
                 "WHERE casefold(title || ' ' || body) LIKE ? ESCAPE '\\' ORDER BY updated_at DESC,id LIMIT 20",
                 ("%" + escaped + "%",),
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [_note(r) for r in rows]
+
+    def get_note(self, note_id: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT id,title,body,created_at,updated_at FROM notes WHERE id=?", (note_id,)
+            ).fetchone()
+        return _note(row) if row else None
+
+    def update_note(self, note_id: str, title: str, body: str, expected_revision: str,
+                    *, birthday_metadata: list[dict] | None = None) -> dict:
+        """Compare-and-set one note; optional enrichment metadata commits with it."""
+        if not isinstance(title, str) or not title.strip() or len(title) > 500 or "\x00" in title:
+            raise ValueError("Укажи название заметки длиной до 500 символов.")
+        if not isinstance(body, str) or len(body) > 16000 or "\x00" in body:
+            raise ValueError("Текст заметки должен быть короче 16 000 символов.")
+        if not isinstance(expected_revision, str) or len(expected_revision) != 64:
+            raise NoteConflictError("Обнови заметку перед изменением: нужна её текущая версия.")
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute(
+                "SELECT id,title,body,created_at,updated_at FROM notes WHERE id=?", (note_id,)
+            ).fetchone()
+            if not row:
+                raise NoteNotFoundError("Заметка не найдена.")
+            current = _note(row)
+            if current["revision"] != expected_revision:
+                raise NoteConflictError("Заметка уже изменилась. Открой её заново; новые данные сохранены.")
+            now = _now()
+            if title != current["title"] or body != current["body"]:
+                self._db.execute("UPDATE notes SET title=?,body=?,updated_at=? WHERE id=?",
+                                 (title, body, now, note_id))
+            if birthday_metadata is not None:
+                self._db.execute(
+                    "INSERT INTO state(key,value_json,updated_at) VALUES(?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                    (f"birthdays:note:{note_id}", _json(birthday_metadata), now),
+                )
+            row = self._db.execute(
+                "SELECT id,title,body,created_at,updated_at FROM notes WHERE id=?", (note_id,)
+            ).fetchone()
+            return _note(row)
 
     def add_task(self, title: str, due: str | None, action_key: str) -> dict:
         task_id, now = _stable_id(action_key), _now()
@@ -320,3 +375,4 @@ class Store:
             if not self._closed:
                 self._db.close()
                 self._closed = True
+

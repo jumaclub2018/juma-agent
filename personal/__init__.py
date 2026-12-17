@@ -1,3 +1,4 @@
 """Personal voice assistant. No access to club databases."""
 
-VERSION = "1.6.3"
+VERSION = "1.7.0"
+

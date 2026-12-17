@@ -8,6 +8,11 @@
   const MAX_RECORD_SECONDS = 30;
   const SAMPLE_RATE = 16000;
   const messages = new Map();
+  const noteDrafts = new Map();
+  const noteRequests = new Map();
+  const noteBusy = new Set();
+  const openNotes = new Set();
+  let statusGeneration = 0;
   const savedConversation = sessionGet("juma.conversation");
   const state = {
     authenticated: false, csrf: "", status: null, active: false, paused: false,
@@ -110,6 +115,7 @@
   }
 
   function showLogin(message) {
+    statusGeneration += 1;
     stopSession({ quiet: true });
     state.authenticated = false; state.csrf = ""; setActiveJob(null);
     $("app").hidden = true; $("bottom-nav").hidden = true; $("auth-screen").hidden = false;
@@ -122,8 +128,10 @@
   }
 
   async function refreshStatus({ resume = false, initial = false } = {}) {
+    const generation = ++statusGeneration;
     try {
       const data = await api("/api/status");
+      if (generation !== statusGeneration) return null;
       if (data.authenticated === false) { showLogin(); return null; }
       state.authenticated = true; state.status = data;
       if (window.JumaLive) window.JumaLive.configure(data.live_voice);
@@ -157,6 +165,7 @@
       }
       return data;
     } catch (error) {
+      if (generation !== statusGeneration) return null;
       if (error.status === 401) { showLogin(); return null; }
       if (initial) showLogin("Не получилось связаться с помощником. Открой его через Telegram или обнови страницу.");
       else if (!isAbort(error)) showNotice(safeMessage(error, "Нет связи с помощником. Проверь интернет и попробуй ещё раз."), true);
@@ -626,16 +635,17 @@
     const list = $("connections-list"); list.replaceChildren();
     window.JumaVoiceSettings.render(list, data, { api, refreshStatus, showNotice, safeMessage });
     window.JumaTelegramAccount.render(list, data, { api, refreshStatus, showNotice, safeMessage });
-    const names = { calendar: "Google Календарь", telegram: "Telegram", max: "MAX", web: "Интернет" };
+    const names = { calendar: "Google Календарь", telegram: "Telegram", max: "MAX", web: "Интернет", juma_students: "База JUMA" };
     const keys = ["calendar", "telegram", "max"];
     if (data.connections && data.connections.web) keys.push("web");
+    if (data.connections && data.connections.juma_students) keys.push("juma_students");
     for (const key of keys) {
       if (key === "telegram" && data.telegram_account && data.telegram_account.transport_enabled) continue;
       const connection = data.connections && data.connections[key] || {};
       const [status, connected] = connectionState(connection.status);
       const card = element("article", "connection-card");
       const header = element("div", "connection-card-header");
-      const serviceIcon = element("span", `service-icon ${key}`); serviceIcon.append(icon(key === "max" ? "message" : key === "web" ? "external" : key));
+      const serviceIcon = element("span", `service-icon ${key}`); serviceIcon.append(icon(key === "max" ? "message" : key === "web" ? "external" : key === "juma_students" ? "note" : key));
       const heading = element("div", "connection-card-heading");
       heading.append(element("h2", "", key === "telegram" ? "Telegram через бота" : connection.label || names[key]), element("span", `connection-status${connected ? " connected" : ""}`, status));
       header.append(serviceIcon, heading); card.append(header);
@@ -742,6 +752,116 @@
     if (Number.isNaN(date.getTime())) return String(value).slice(0, 80);
     return new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "long", timeZone: "Europe/Moscow" }).format(date);
   }
+  function noteRequest(note, action, values) {
+    const key = `${note.id}:${action}`;
+    const fingerprint = JSON.stringify(values);
+    const previous = noteRequests.get(key);
+    if (previous && previous.fingerprint === fingerprint) return previous.body;
+    const body = { request_id: newID(), ...values };
+    noteRequests.set(key, { fingerprint, body });
+    return body;
+  }
+  async function copyNote(note, card) {
+    const text = `${note.title || "Заметка"}\n\n${note.body || ""}`;
+    try {
+      if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error("clipboard unavailable");
+      await navigator.clipboard.writeText(text);
+      showNotice("Список скопирован. Его можно вставить в Заметки или отправить нужному человеку.");
+    } catch (_) {
+      let copy = card.querySelector(".note-copy-text");
+      if (!copy) {
+        copy = element("textarea", "note-copy-text");
+        copy.readOnly = true; copy.rows = 7; copy.setAttribute("aria-label", "Текст для копирования");
+        card.append(copy);
+      }
+      copy.value = text; copy.focus(); copy.select();
+      showNotice("Телефон не разрешил автоматическое копирование. Текст выделен — нажми «Копировать» в меню выделения.");
+    }
+  }
+  function birthdaySummary(summary) {
+    const count = (key) => Math.max(0, Number(summary && summary[key]) || 0);
+    const pieces = [`Даты добавлены: ${count("matched")} из ${count("total")}.`];
+    if (count("existing")) pieces.push(`Уже были в списке: ${count("existing")}.`);
+    if (count("missing")) pieces.push(`Не найдены: ${count("missing")}.`);
+    if (count("ambiguous")) pieces.push(`Нужно выбрать ученика: ${count("ambiguous")}.`);
+    if (count("invalid")) pieces.push(`Нужно проверить дату: ${count("invalid")}.`);
+    return pieces.join(" ");
+  }
+  async function changeNote(note, action, values) {
+    if (noteBusy.has(note.id)) return;
+    // A status request started before a write must never redraw older note data
+    // after that write completes. Invalidate once more when the result arrives.
+    statusGeneration += 1;
+    noteBusy.add(note.id); openNotes.add(note.id);
+    renderThings(state.status || {});
+    try {
+      const result = await api(`/api/notes/${encodeURIComponent(note.id)}/${action}`, {
+        method: "POST", body: noteRequest(note, action, values), timeout: 45000,
+      });
+      statusGeneration += 1;
+      noteRequests.delete(`${note.id}:${action}`);
+      if (action === "update") noteDrafts.delete(note.id);
+      if (result.note && state.status && Array.isArray(state.status.notes)) {
+        state.status.notes = state.status.notes.map((item) => item.id === note.id ? result.note : item);
+      }
+      showNotice(action === "birthdays" ? birthdaySummary(result.summary) : "Изменения сохранены в помощнике.");
+      await refreshStatus();
+    } catch (error) {
+      // Reusing an identical request after a lost response must not apply it twice.
+      if (error instanceof RequestError && error.status > 0) noteRequests.delete(`${note.id}:${action}`);
+      showNotice(safeMessage(error, "Ответ не получен. Изменение могло сохраниться; обнови список или повтори тот же запрос."), true);
+      if (error instanceof RequestError && error.status === 409) await refreshStatus();
+    } finally {
+      noteBusy.delete(note.id); renderThings(state.status || {});
+    }
+  }
+  function renderNote(note, data) {
+    const card = element("details", "note-card"), summary = element("summary");
+    card.open = openNotes.has(note.id) || noteDrafts.has(note.id);
+    card.addEventListener("toggle", () => { if (card.open) openNotes.add(note.id); else openNotes.delete(note.id); });
+    summary.append(icon("note"), element("span", "", note.title || "Заметка"), icon("arrow", "note-chevron"));
+    card.append(summary, element("div", "note-body", note.body || ""));
+    const actions = element("div", "note-actions");
+    const copy = actionButton("Копировать", () => copyNote(note, card));
+    const edit = actionButton("Изменить", () => {
+      noteDrafts.set(note.id, { title: note.title || "", body: note.body || "", revision: note.revision });
+      openNotes.add(note.id); renderThings(state.status || {});
+      const field = $("note-title-" + note.id); if (field) field.focus();
+    });
+    edit.disabled = noteBusy.has(note.id) || noteDrafts.has(note.id) || !note.revision;
+    actions.append(copy, edit);
+    if (data.connections && data.connections.juma_students) {
+      const birthdays = actionButton(noteBusy.has(note.id) ? "Обновляю список…" : "Добавить даты рождения", () =>
+        changeNote(note, "birthdays", { expected_revision: note.revision }));
+      birthdays.disabled = noteBusy.has(note.id) || noteDrafts.has(note.id) || !note.revision ||
+        data.connections.juma_students.status === "not_configured";
+      actions.append(birthdays);
+    }
+    card.append(actions);
+    const draft = noteDrafts.get(note.id);
+    if (draft) {
+      const editor = element("form", "note-editor");
+      const titleLabel = element("label", "", "Название"), title = element("input");
+      title.id = "note-title-" + note.id; title.value = draft.title; title.maxLength = 500; title.required = true;
+      title.addEventListener("input", () => { draft.title = title.value; }); titleLabel.append(title);
+      const bodyLabel = element("label", "", "Список или заметка"), body = element("textarea");
+      body.value = draft.body; body.rows = 12; body.maxLength = 16000;
+      body.addEventListener("input", () => { draft.body = body.value; }); bodyLabel.append(body);
+      const save = element("button", "secondary-button", noteBusy.has(note.id) ? "Сохраняю…" : "Сохранить");
+      save.type = "submit"; save.disabled = noteBusy.has(note.id);
+      const cancel = actionButton("Закрыть без сохранения", () => {
+        noteDrafts.delete(note.id); renderThings(state.status || {});
+      }, "text-button");
+      cancel.disabled = noteBusy.has(note.id); title.disabled = noteBusy.has(note.id); body.disabled = noteBusy.has(note.id);
+      editor.addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (!draft.title.trim()) { title.focus(); return; }
+        changeNote(note, "update", { expected_revision: draft.revision, title: draft.title, body: draft.body });
+      });
+      editor.append(titleLabel, bodyLabel, save, cancel); card.append(editor);
+    }
+    return card;
+  }
   function renderThings(data) {
     const tasks = Array.isArray(data.tasks) ? data.tasks : [];
     const notes = Array.isArray(data.notes) ? data.notes : [];
@@ -760,11 +880,7 @@
       if (task.due) details.append(element("p", "task-due", `Срок: ${dueLabel(task.due)}`));
       card.append(check, details); $("tasks-list").append(card);
     }
-    for (const note of notes) {
-      const card = element("details", "note-card"), summary = element("summary");
-      summary.append(icon("note"), element("span", "", note.title || "Заметка"), icon("arrow", "note-chevron"));
-      card.append(summary, element("div", "note-body", note.body || "")); $("notes-list").append(card);
-    }
+    for (const note of notes) $("notes-list").append(renderNote(note, data));
     if (!tasks.length) renderEmpty($("tasks-list"), "checklist", "Пока без задач", "Скажи, что нужно сделать, — и задача появится здесь.");
     if (!notes.length) renderEmpty($("notes-list"), "note", "Место для важных мыслей", "Попроси сохранить идею, список или заметку.");
   }
@@ -897,3 +1013,4 @@
   });
   boot().catch(() => showLogin("Не получилось загрузить помощника. Открой его через Telegram ещё раз."));
 })();
+

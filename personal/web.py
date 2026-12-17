@@ -2,7 +2,8 @@
 
 HTTP requests only enqueue durable turns. Disconnecting a browser, stopping
 polling, or closing the HTTP listener cannot silently retry or cancel a write.
-The Engine remains the sole authority for tools and their external effects.
+The Engine remains the authority for tools and external effects. Owner-only
+note routes also allow direct edits with optimistic version checks.
 """
 
 from __future__ import annotations
@@ -30,6 +31,8 @@ from . import VERSION
 from .voice import VoiceError
 from .phone import valid_call_contact
 from .live import LiveVoice
+from .connectors import ConnectorError
+from .store import NoteNotFoundError
 
 LOG = logging.getLogger("personal.web")
 COOKIE_NAME = "__Host-personal_session"
@@ -108,6 +111,7 @@ class WebAssistant:
         self._speech_task: asyncio.Task | None = None
         self._voice_config_lock = asyncio.Lock()
         self._telegram_config_lock = asyncio.Lock()
+        self._note_lock = asyncio.Lock()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self._stopping = False
@@ -135,6 +139,8 @@ class WebAssistant:
             web.post("/api/voice", self._voice_turn),
             web.get("/api/turn/{turn_id}", self._get_turn),
             web.post("/api/confirm", self._confirm),
+            web.post("/api/notes/{note_id}/update", self._note_update),
+            web.post("/api/notes/{note_id}/birthdays", self._note_birthdays),
             web.post("/api/speech", self._speech),
             web.post("/api/voice-settings/voices", self._voice_choices),
             web.post("/api/voice-settings/configure", self._voice_configure),
@@ -589,6 +595,97 @@ class WebAssistant:
                 self.bot.integration["telegram_account"] = account.status()
                 return _error(422, exc.reason, str(exc), telegram_account=self._telegram_account_status())
 
+    def _students_status(self):
+        service = getattr(self.bot.engine, "birthdays", None)
+        if service is None:
+            return None
+        try:
+            result = service.status()
+            status = result.get("status", "unavailable") if isinstance(result, dict) else "unavailable"
+        except Exception:
+            status = "unavailable"
+        if status not in {"ready", "configured", "connected", "unavailable", "not_configured"}:
+            status = "unavailable"
+        description = ("Даты рождения из базы клуба. Можно дополнить сохранённый список участников."
+                       if status in {"ready", "connected"} else
+                       "Подключение настроено. Даты проверяются при обновлении списка."
+                       if status == "configured" else
+                       "База учеников сейчас недоступна. Сохранённые списки остаются на месте."
+                       if status == "unavailable" else "База учеников ещё не подключена.")
+        return {"status": status, "label": "База JUMA", "description": description}
+
+    async def _note_data(self, request, *, edit=False):
+        required = {"request_id", "expected_revision"}
+        if edit:
+            required |= {"title", "body"}
+        data = await self._json(request, required)
+        try:
+            data["request_id"] = _uuid(data["request_id"])
+        except (ValueError, TypeError, AttributeError):
+            raise web.HTTPBadRequest() from None
+        note_id = request.match_info["note_id"]
+        if (not re.fullmatch(r"[0-9a-f]{16}", note_id)
+                or not isinstance(data["expected_revision"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", data["expected_revision"])):
+            raise web.HTTPBadRequest()
+        if edit and (not isinstance(data["title"], str) or not data["title"].strip()
+                     or len(data["title"]) > 500 or "\x00" in data["title"]
+                     or not isinstance(data["body"], str) or len(data["body"]) > 16000
+                     or "\x00" in data["body"]):
+            raise web.HTTPBadRequest()
+        return note_id, data
+
+    async def _note_update(self, request):
+        note_id, data = await self._note_data(request, edit=True)
+        key = "web:note-update:" + data["request_id"]
+        args = {"note_id": note_id, **{k: v for k, v in data.items() if k != "request_id"}}
+        async with self._note_lock:
+            try:
+                receipt = self.store.start_action(key, "web_note_update", args)
+            except ValueError:
+                return _error(409, "request_conflict", "Этот запрос уже использован для другого изменения.")
+            if receipt["status"] == "succeeded":
+                return web.json_response(receipt["result"])
+            if receipt["status"] == "failed":
+                saved = receipt.get("result") or {}
+                return _error(saved.get("http_status", 409), saved.get("error", "note_changed"),
+                              saved.get("message", "Обнови список и повтори изменение."))
+            if receipt["status"] != "new":
+                return _error(409, "note_pending", "Изменение уже начато. Обнови список, чтобы проверить результат.")
+            note = self.store.get_note(note_id)
+            if note is None:
+                result = {"http_status": 404, "error": "note_missing", "message": "Заметка не найдена. Обнови список."}
+            elif note.get("revision") != data["expected_revision"]:
+                result = {"http_status": 409, "error": "note_changed",
+                          "message": "Заметка уже изменилась. Твой текст сохранён в редакторе; обнови список перед новой правкой."}
+            else:
+                try:
+                    updated = self.store.update_note(note_id, data["title"], data["body"], data["expected_revision"])
+                except (ValueError, KeyError):
+                    result = {"http_status": 409, "error": "note_changed", "message": "Заметка уже изменилась. Обнови список перед новой правкой."}
+                else:
+                    payload = {"note": updated}
+                    self.store.finish_action(key, "succeeded", payload)
+                    return web.json_response(payload)
+            self.store.finish_action(key, "failed", result)
+            return _error(result["http_status"], result["error"], result["message"])
+
+    async def _note_birthdays(self, request):
+        note_id, data = await self._note_data(request)
+        service = getattr(self.bot.engine, "birthdays", None)
+        if service is None:
+            return _error(503, "students_unavailable", "База учеников ещё не подключена. Список сохранён без изменений.")
+        try:
+            result = await service.enrich_note(note_id, data["expected_revision"],
+                                               "web:note-birthdays:" + data["request_id"])
+            return web.json_response(result)
+        except (KeyError, NoteNotFoundError):
+            return _error(404, "note_missing", "Заметка не найдена. Обнови список.")
+        except ValueError:
+            return _error(409, "note_changed", "Заметка уже изменилась. Обнови список перед добавлением дат рождения.")
+        except ConnectorError as exc:
+            return _error(422, "birthday_lookup", str(exc)[:300])
+
     async def _status(self, request):
         targets = self.store.list_targets()
         telegram_count = sum(target.get("platform") == "telegram" for target in targets)
@@ -659,6 +756,7 @@ class WebAssistant:
                         if max_status == "configured" else "Бот MAX не подключён. Доступа к личному аккаунту нет."},
                 "web": {"status": web_status, "label": "Интернет",
                         "description": "Поиск и чтение публичных сайтов. Действия в аккаунтах пока не подключены."},
+                **({"juma_students": self._students_status()} if getattr(self.bot.engine, "birthdays", None) is not None else {}),
             },
             "capabilities": {
                 "voice_input": self._integration("voice").get("status") == "ready",
@@ -933,4 +1031,5 @@ class WebAssistant:
             raise
         except Exception:
             return _error(503, "speech_unavailable", "Не удалось озвучить ответ. Текст ответа сохранён.")
+
 
